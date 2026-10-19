@@ -1,0 +1,11 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "forge-memory"
+version = "0.1.0"
+description = "Local-first, privacy-preserving engineering memory graph."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
