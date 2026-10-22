@@ -74,3 +74,22 @@ class GitIngestConfig(BaseModel):
             r"^merge\s+(?:branch|pull request|remote-tracking)\b",
         ]
     )
+
+
+class ServerConfig(BaseModel):
+    """Configuration for the local FastAPI HTTP server."""
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+    @field_validator("host")
+    @classmethod
+    def validate_loopback(cls, value: str) -> str:
+        """Restrict HTTP server binding to loopback addresses by default."""
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        if value not in allowed and os.environ.get("FORGE_ALLOW_NON_LOCALHOST") != "1":
+            raise ValueError(
+                f"Refusing non-loopback host '{value}'. Use 127.0.0.1/localhost "
+                "or set FORGE_ALLOW_NON_LOCALHOST=1 explicitly."
+            )
+        return value
