@@ -36,3 +36,41 @@ class LLMConfig(BaseModel):
     ollama_base_url: str = "http://127.0.0.1:11434"
     openai_base_url: str = "https://api.openai.com/v1"
     api_key_env: str = ""
+
+
+class RetrievalConfig(BaseModel):
+    """Configuration for hybrid FTS5 + vector + metadata ranking."""
+
+    rrf_k: int = 60
+    fts_weight: float = 1.0
+    vector_weight: float = 1.0
+    recency_weight: float = 0.25
+    recency_half_life_days: float = 90.0
+    importance_weight: float = 0.15
+
+
+class RedactionConfig(BaseModel):
+    """Configuration for ingestion-time secret and PII redaction."""
+
+    enabled: bool = True
+    allowlist: list[str] = Field(default_factory=list)
+
+
+class GitIngestConfig(BaseModel):
+    """Configuration for `forge add --from-git`."""
+
+    skip_merge_commits: bool = True
+    default_limit: int = 50
+    noise_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"^wip\b",
+            r"^fixup!",
+            r"^squash!",
+            r"^typo\b",
+            r"^lint\b",
+            r"^format\b",
+            r"^fmt\b",
+            r"^chore(?:\([^)]+\))?:\s*(?:bump|format|lint|whitespace)\b",
+            r"^merge\s+(?:branch|pull request|remote-tracking)\b",
+        ]
+    )
