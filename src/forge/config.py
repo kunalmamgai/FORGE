@@ -93,3 +93,38 @@ class ServerConfig(BaseModel):
                 "or set FORGE_ALLOW_NON_LOCALHOST=1 explicitly."
             )
         return value
+
+
+class ForgeConfig(BaseModel):
+    """Top-level Forge configuration."""
+
+    home_dir: Path = Field(default_factory=lambda: Path.home() / ".forge")
+    db_path: Path | None = None
+    config_path: Path | None = None
+    embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
+    redaction: RedactionConfig = Field(default_factory=RedactionConfig)
+    git: GitIngestConfig = Field(default_factory=GitIngestConfig)
+    server: ServerConfig = Field(default_factory=ServerConfig)
+
+    def resolved_home(self) -> Path:
+        """Return expanded home directory path."""
+        return self.home_dir.expanduser().resolve()
+
+    def resolved_db_path(self) -> Path:
+        """Return resolved SQLite database file path."""
+        if self.db_path is not None:
+            return self.db_path.expanduser().resolve()
+        return self.resolved_home() / "forge.db"
+
+    def resolved_config_path(self) -> Path:
+        """Return resolved TOML configuration file path."""
+        if self.config_path is not None:
+            return self.config_path.expanduser().resolve()
+        return self.resolved_home() / "config.toml"
+
+    def ensure_dirs(self) -> None:
+        """Create Forge home and database parent directories if missing."""
+        self.resolved_home().mkdir(parents=True, exist_ok=True)
+        self.resolved_db_path().parent.mkdir(parents=True, exist_ok=True)
