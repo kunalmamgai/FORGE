@@ -128,3 +128,63 @@ class ForgeConfig(BaseModel):
         """Create Forge home and database parent directories if missing."""
         self.resolved_home().mkdir(parents=True, exist_ok=True)
         self.resolved_db_path().parent.mkdir(parents=True, exist_ok=True)
+
+
+def _apply_env_overrides(raw: dict) -> dict:
+    """Apply `FORGE_*` environment variable overrides onto parsed config data."""
+    if env_emb := os.environ.get("FORGE_EMBEDDING_PROVIDER"):
+        raw.setdefault("embedding", {})["provider"] = env_emb
+    if env_emb_model := os.environ.get("FORGE_EMBEDDING_MODEL"):
+        raw.setdefault("embedding", {})["model"] = env_emb_model
+    if env_llm := os.environ.get("FORGE_LLM_PROVIDER"):
+        raw.setdefault("llm", {})["provider"] = env_llm
+    if env_llm_model := os.environ.get("FORGE_LLM_MODEL"):
+        raw.setdefault("llm", {})["model"] = env_llm_model
+    if os.environ.get("FORGE_ALLOW_CLOUD_LLM") == "1":
+        raw.setdefault("llm", {})["allow_cloud_llm"] = True
+    if env_host := os.environ.get("FORGE_HOST"):
+        raw.setdefault("server", {})["host"] = env_host
+    if env_port := os.environ.get("FORGE_PORT"):
+        raw.setdefault("server", {})["port"] = int(env_port)
+    return raw
+
+
+def load_config(
+    home_dir: Path | str | None = None,
+    db_path: Path | str | None = None,
+) -> ForgeConfig:
+    """Load Forge configuration from TOML file and environment overrides."""
+    resolved_home = Path(
+        home_dir or os.environ.get("FORGE_HOME") or (Path.home() / ".forge")
+    ).expanduser()
+    resolved_cfg_path = resolved_home / "config.toml"
+
+    raw: dict = {}
+    if resolved_cfg_path.exists():
+        with resolved_cfg_path.open("rb") as fh:
+            raw = tomllib.load(fh)
+
+    raw = _apply_env_overrides(raw)
+    raw["home_dir"] = str(resolved_home)
+    raw["config_path"] = str(resolved_cfg_path)
+
+    explicit_db = db_path or os.environ.get("FORGE_DB")
+    if explicit_db is not None:
+        raw["db_path"] = str(Path(explicit_db).expanduser())
+    elif "db_path" in raw and raw["db_path"] is not None:
+        raw["db_path"] = str(Path(raw["db_path"]).expanduser())
+
+    return ForgeConfig.model_validate(raw)
+
+
+def save_config(config: ForgeConfig, overwrite: bool = False) -> Path:
+    """Write configuration to TOML on disk."""
+    config.ensure_dirs()
+    cfg_path = config.resolved_config_path()
+    if cfg_path.exists() and not overwrite:
+        return cfg_path
+
+    data = config.model_dump(mode="json", exclude={"home_dir", "config_path", "db_path"})
+    with cfg_path.open("wb") as fh:
+        tomli_w.dump(data, fh)
+    return cfg_path
