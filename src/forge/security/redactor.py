@@ -123,3 +123,14 @@ def _shannon_entropy(value: str) -> float:
         counts[ch] = counts.get(ch, 0) + 1
     length = len(value)
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+class SecretRedactor:
+    """Deterministic redactor for secrets, tokens, private URLs, and PII."""
+
+    def __init__(self, enabled: bool = True, allowlist: list[str] | None = None) -> None:
+        self.enabled = enabled
+        self.allowlist = set(allowlist or [])
+
+    def _is_allowed(self, token: str) -> bool:
+        return token in self.allowlist or bool(_PLACEHOLDER_RE.match(token))
