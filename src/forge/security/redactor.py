@@ -134,3 +134,15 @@ class SecretRedactor:
 
     def _is_allowed(self, token: str) -> bool:
         return token in self.allowlist or bool(_PLACEHOLDER_RE.match(token))
+
+    def redact(self, text: str | None) -> RedactionResult:
+        if not text or not self.enabled:
+            return RedactionResult(text=text or "")
+        current = text
+        counts: dict[str, int] = {}
+        for cat, pattern, repl in _PATTERN_RULES:
+            if repl and pattern.search(current):
+                current, n = pattern.subn(repl, current)
+                if n:
+                    counts[cat] = counts.get(cat, 0) + n
+        return RedactionResult(text=current, redacted_counts=counts)
