@@ -52,3 +52,48 @@ class Visibility(StrEnum):
     SHAREABLE = "shareable"
     PRIVATE = "private"
     SENSITIVE = "sensitive"
+
+
+class Outcome(StrEnum):
+    SOLVED = "solved"
+    ONGOING = "ongoing"
+    FAILED = "failed"
+    ABANDONED = "abandoned"
+    LEARNED = "learned"
+    UNKNOWN = "unknown"
+
+
+class ArtifactKind(StrEnum):
+    REPO = "repo"
+    COMMIT = "commit"
+    PULL_REQUEST = "pull_request"
+    ISSUE = "issue"
+    FILE = "file"
+    URL = "url"
+    NOTE = "note"
+
+
+class EntityKind(StrEnum):
+    PERSON = "person"
+    PROJECT = "project"
+    TECHNOLOGY = "technology"
+    SKILL = "skill"
+    CONCEPT = "concept"
+    COMPANY = "company"
+    INTERVIEW_QUESTION = "interview_question"
+
+
+class EntityRelation(StrEnum):
+    USED = "used"
+    FIXED = "fixed"
+    LEARNED = "learned"
+    FAILED_AT = "failed_at"
+    REVIEWED = "reviewed"
+    CONTRIBUTED_TO = "contributed_to"
+    BLOCKED_BY = "blocked_by"
+
+
+class EntityLinkStatus(StrEnum):
+    PROPOSED = "proposed"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
