@@ -133,16 +133,85 @@ class SecretRedactor:
         self.allowlist = set(allowlist or [])
 
     def _is_allowed(self, token: str) -> bool:
-        return token in self.allowlist or bool(_PLACEHOLDER_RE.match(token))
+        if token in self.allowlist:
+            return True
+        if _PLACEHOLDER_RE.match(token):
+            return True
+        return False
 
     def redact(self, text: str | None) -> RedactionResult:
+        """Redact sensitive values from text and return counts by category."""
         if not text or not self.enabled:
             return RedactionResult(text=text or "")
-        current = text
+
         counts: dict[str, int] = {}
-        for cat, pattern, repl in _PATTERN_RULES:
-            if repl and pattern.search(current):
-                current, n = pattern.subn(repl, current)
-                if n:
-                    counts[cat] = counts.get(cat, 0) + n
+        current = text
+
+        def _bump(category: str) -> None:
+            counts[category] = counts.get(category, 0) + 1
+
+        for category, pattern, replacement in _PATTERN_RULES:
+            if category == "DB_URI":
+
+                def _replace_uri(match: re.Match[str], cat: str = category) -> str:
+                    full = match.group(0)
+                    if self._is_allowed(full):
+                        return full
+                    _bump(cat)
+                    return f"{match.group(1)}[REDACTED:CREDENTIALS]@{match.group(4)}"
+
+                current = pattern.sub(_replace_uri, current)
+            elif category == "AUTH_HEADER":
+
+                def _replace_auth(match: re.Match[str], cat: str = category) -> str:
+                    val = match.group(2)
+                    if self._is_allowed(val):
+                        return match.group(0)
+                    _bump(cat)
+                    return f"{match.group(1)}[REDACTED:AUTH_TOKEN]"
+
+                current = pattern.sub(_replace_auth, current)
+            else:
+                assert replacement is not None
+
+                def _replace_simple(
+                    match: re.Match[str], cat: str = category, repl: str = replacement
+                ) -> str:
+                    token = match.group(0)
+                    if self._is_allowed(token):
+                        return token
+                    # Preserve GitHub noreply addresses if present in text
+                    if cat == "EMAIL" and token.lower().endswith("@users.noreply.github.com"):
+                        return token
+                    _bump(cat)
+                    return repl
+
+                current = pattern.sub(_replace_simple, current)
+
+        def _replace_secret_assign(match: re.Match[str]) -> str:
+            key, sep, quote, val = match.groups()
+            if self._is_allowed(val):
+                return match.group(0)
+            _bump("SECRET_ASSIGNMENT")
+            return f"{key}{sep}{quote}[REDACTED:SECRET]{quote}"
+
+        current = _SECRET_ASSIGN_RE.sub(_replace_secret_assign, current)
+
+        def _replace_entropy(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if self._is_allowed(token) or _HEX_SHA_RE.match(token):
+                return token
+            # Skip normal identifiers or module paths lacking mixed character classes
+            has_upper = any(c.isupper() for c in token)
+            has_lower = any(c.islower() for c in token)
+            has_digit = any(c.isdigit() for c in token)
+            if not (has_upper and has_lower and has_digit):
+                return token
+            if _shannon_entropy(token) >= 4.2:
+                _bump("HIGH_ENTROPY_SECRET")
+                return "[REDACTED:SECRET]"
+            return token
+
+        current = _HIGH_ENTROPY_CANDIDATE_RE.sub(_replace_entropy, current)
+
         return RedactionResult(text=current, redacted_counts=counts)
