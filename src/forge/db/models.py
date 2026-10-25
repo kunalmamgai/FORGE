@@ -97,3 +97,54 @@ class EntityLinkStatus(StrEnum):
     PROPOSED = "proposed"
     CONFIRMED = "confirmed"
     REJECTED = "rejected"
+
+
+class ForgeMeta(SQLModel, table=True):
+    """Key-value store for database metadata and active vector index parameters."""
+
+    __tablename__ = "forge_meta"
+
+    key: str = Field(primary_key=True)
+    value: str = Field(default="")
+
+
+class Memory(SQLModel, table=True):
+    """A first-class engineering event with structured context and provenance."""
+    __tablename__ = "memories"
+    id: str = Field(default_factory=new_id, primary_key=True)
+    type: str = Field(default=MemoryType.LEARNING.value, index=True)
+    title: str = Field(index=True)
+    project: str | None = Field(default=None, index=True)
+    raw_content: str = Field(sa_column=Column(Text, nullable=False))
+    normalized_text: str = Field(sa_column=Column(Text, nullable=False))
+    summary: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    what_happened: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    fix: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    lesson: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    outcome: str = Field(default=Outcome.UNKNOWN.value, index=True)
+    difficulty: int | None = Field(default=None, ge=1, le=5)
+    occurred_at: datetime = Field(default_factory=utcnow, index=True)
+    created_at: datetime = Field(default_factory=utcnow, index=True)
+    updated_at: datetime = Field(default_factory=utcnow)
+    source_type: str = Field(default=SourceType.CLI.value, index=True)
+    source_uri: str | None = Field(default=None)
+    content_hash: str = Field(index=True)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    status: str = Field(default=MemoryStatus.APPROVED.value, index=True)
+    visibility: str = Field(default=Visibility.SHAREABLE.value, index=True)
+    tags_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, default="[]"))
+    embedding_id: str | None = Field(default=None)
+    extraction_prompt_version: str | None = Field(default=None)
+    @property
+    def tags(self) -> list[str]:
+        """Decode stored tags JSON array."""
+        try:
+            loaded = json.loads(self.tags_json)
+            return [str(x) for x in loaded] if isinstance(loaded, list) else []
+        except json.JSONDecodeError:
+            return []
+    def set_tags(self, tags: list[str]) -> None:
+        """Normalize and store tags as JSON."""
+        cleaned = sorted({t.strip() for t in tags if t and t.strip()}, key=str.lower)
+        self.tags_json = json.dumps(cleaned)
