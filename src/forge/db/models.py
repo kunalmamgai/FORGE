@@ -184,3 +184,39 @@ class MemoryArtifact(SQLModel, table=True):
     artifact_id: str = Field(foreign_key="artifacts.id", primary_key=True, ondelete="CASCADE")
     role: str = Field(default="evidence")
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class Entity(SQLModel, table=True):
+    """Graph node representing a technology, project, skill, concept, person, or question."""
+
+    __tablename__ = "entities"
+    __table_args__ = (UniqueConstraint("kind", "canonical_name", name="uq_entity_kind_canonical"),)
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    kind: str = Field(index=True)
+    name: str = Field(index=True)
+    canonical_name: str = Field(index=True)
+    aliases_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, default="[]"))
+    description: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+
+    @property
+    def aliases(self) -> list[str]:
+        """Decode aliases JSON array."""
+        try:
+            loaded = json.loads(self.aliases_json)
+            return [str(x) for x in loaded] if isinstance(loaded, list) else []
+        except json.JSONDecodeError:
+            return []
+
+
+class MemoryEntity(SQLModel, table=True):
+    """Typed, status-tracked edge between a Memory and an Entity."""
+
+    __tablename__ = "memory_entities"
+
+    memory_id: str = Field(foreign_key="memories.id", primary_key=True, ondelete="CASCADE")
+    entity_id: str = Field(foreign_key="entities.id", primary_key=True, ondelete="CASCADE")
+    relation: str = Field(default=EntityRelation.USED.value, primary_key=True)
+    weight: float = Field(default=1.0)
+    status: str = Field(default=EntityLinkStatus.CONFIRMED.value, index=True)
+    source: str = Field(default="manual")
