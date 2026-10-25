@@ -148,3 +148,39 @@ class Memory(SQLModel, table=True):
         """Normalize and store tags as JSON."""
         cleaned = sorted({t.strip() for t in tags if t and t.strip()}, key=str.lower)
         self.tags_json = json.dumps(cleaned)
+
+
+class Artifact(SQLModel, table=True):
+    """Source evidence artifact (repo, commit, PR, file, URL, note)."""
+
+    __tablename__ = "artifacts"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    kind: str = Field(index=True)
+    external_id: str | None = Field(default=None, index=True)
+    uri: str | None = Field(default=None, index=True)
+    repo: str | None = Field(default=None, index=True)
+    sha: str | None = Field(default=None, index=True)
+    author: str | None = Field(default=None)
+    timestamp: datetime | None = Field(default=None)
+    metadata_json: str = Field(default="{}", sa_column=Column(Text, nullable=False, default="{}"))
+
+    @property
+    def metadata_dict(self) -> dict:
+        """Decode artifact metadata JSON."""
+        try:
+            loaded = json.loads(self.metadata_json)
+            return loaded if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+
+class MemoryArtifact(SQLModel, table=True):
+    """Many-to-many link between a Memory and its evidence Artifacts."""
+
+    __tablename__ = "memory_artifacts"
+
+    memory_id: str = Field(foreign_key="memories.id", primary_key=True, ondelete="CASCADE")
+    artifact_id: str = Field(foreign_key="artifacts.id", primary_key=True, ondelete="CASCADE")
+    role: str = Field(default="evidence")
+    created_at: datetime = Field(default_factory=utcnow)
