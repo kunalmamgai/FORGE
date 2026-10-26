@@ -220,3 +220,46 @@ class MemoryEntity(SQLModel, table=True):
     weight: float = Field(default=1.0)
     status: str = Field(default=EntityLinkStatus.CONFIRMED.value, index=True)
     source: str = Field(default="manual")
+
+
+class Review(SQLModel, table=True):
+    """Spaced-repetition review log for a Memory."""
+
+    __tablename__ = "reviews"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    memory_id: str = Field(foreign_key="memories.id", index=True, ondelete="CASCADE")
+    reviewed_at: datetime = Field(default_factory=utcnow)
+    recall_score: int = Field(ge=1, le=5)
+    next_review_at: datetime
+    interval_days: int = Field(ge=1)
+
+
+class MemoryEmbedding(SQLModel, table=True):
+    """Versioned embedding vector storage decoupled from raw Memory rows."""
+
+    __tablename__ = "memory_embeddings"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    memory_id: str = Field(foreign_key="memories.id", index=True, ondelete="CASCADE")
+    model_name: str = Field(index=True)
+    vector_dim: int
+    embedding_version: str = Field(default="v1")
+    chunking_strategy: str = Field(default="whole_memory_v1")
+    text_hash: str
+    vector_blob: bytes
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class SearchLog(SQLModel, table=True):
+    """Local-only search latency and evidence coverage metrics log."""
+
+    __tablename__ = "search_logs"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    query: str
+    mode: str = Field(default="hybrid")
+    latency_ms: float
+    result_count: int
+    top_result_has_evidence: bool = Field(default=False)
+    created_at: datetime = Field(default_factory=utcnow, index=True)
