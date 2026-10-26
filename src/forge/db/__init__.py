@@ -1,1 +1,45 @@
 """Database models, SQLite/FTS5/sqlite-vec engine, and indexing helpers."""
+
+from forge.db.engine import DatabaseManager
+from forge.db.models import (
+    Artifact,
+    ArtifactKind,
+    Entity,
+    EntityKind,
+    EntityLinkStatus,
+    EntityRelation,
+    ForgeMeta,
+    Memory,
+    MemoryArtifact,
+    MemoryEmbedding,
+    MemoryEntity,
+    MemoryStatus,
+    MemoryType,
+    Outcome,
+    Review,
+    SearchLog,
+    SourceType,
+    Visibility,
+)
+
+__all__ = [
+    "Artifact",
+    "ArtifactKind",
+    "DatabaseManager",
+    "Entity",
+    "EntityKind",
+    "EntityLinkStatus",
+    "EntityRelation",
+    "ForgeMeta",
+    "Memory",
+    "MemoryArtifact",
+    "MemoryEmbedding",
+    "MemoryEntity",
+    "MemoryStatus",
+    "MemoryType",
+    "Outcome",
+    "Review",
+    "SearchLog",
+    "SourceType",
+    "Visibility",
+]
