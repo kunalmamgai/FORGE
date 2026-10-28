@@ -77,3 +77,114 @@ class _CloudConsentMixin:
         if not api_key:
             raise RuntimeError(f"Missing API key in environment variable '{self.api_key_env}'.")
         return api_key
+
+
+class OpenAICompatibleLLMProvider(_CloudConsentMixin):
+    """OpenAI-compatible cloud chat completion provider."""
+
+    provider_name = "openai"
+
+    def __init__(
+        self,
+        model_name: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1",
+        api_key_env: str = "OPENAI_API_KEY",
+        allow_cloud: bool = False,
+        timeout: float = 60.0,
+    ) -> None:
+        super().__init__(allow_cloud=allow_cloud, api_key_env=api_key_env or "OPENAI_API_KEY")
+        self.model_name = model_name
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        api_key = self._require_consent_and_key()
+        resp = httpx.post(
+            f"{self.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.2,
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        choices = resp.json()["choices"]
+        return str(choices[0]["message"]["content"]).strip()
+
+
+class AnthropicLLMProvider(_CloudConsentMixin):
+    """Anthropic Messages API cloud LLM provider."""
+
+    provider_name = "anthropic"
+
+    def __init__(
+        self,
+        model_name: str = "claude-3-5-haiku-latest",
+        api_key_env: str = "ANTHROPIC_API_KEY",
+        allow_cloud: bool = False,
+        timeout: float = 60.0,
+    ) -> None:
+        super().__init__(allow_cloud=allow_cloud, api_key_env=api_key_env or "ANTHROPIC_API_KEY")
+        self.model_name = model_name
+        self.timeout = timeout
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        api_key = self._require_consent_and_key()
+        resp = httpx.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": self.model_name,
+                "max_tokens": 1024,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        parts = resp.json().get("content", [])
+        return "".join(p.get("text", "") for p in parts if p.get("type") == "text").strip()
+
+
+class GeminiLLMProvider(_CloudConsentMixin):
+    """Google Gemini REST cloud LLM provider."""
+
+    provider_name = "gemini"
+
+    def __init__(
+        self,
+        model_name: str = "gemini-2.5-flash",
+        api_key_env: str = "GEMINI_API_KEY",
+        allow_cloud: bool = False,
+        timeout: float = 60.0,
+    ) -> None:
+        super().__init__(allow_cloud=allow_cloud, api_key_env=api_key_env or "GEMINI_API_KEY")
+        self.model_name = model_name
+        self.timeout = timeout
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        api_key = self._require_consent_and_key()
+        resp = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent",
+            params={"key": api_key},
+            json={
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"parts": [{"text": user_prompt}]}],
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        candidates = resp.json().get("candidates", [])
+        if not candidates:
+            return ""
+        parts = candidates[0].get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in parts).strip()
