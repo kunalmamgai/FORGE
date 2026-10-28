@@ -52,3 +52,28 @@ class OllamaLLMProvider:
         resp.raise_for_status()
         data = resp.json()
         return str(data.get("message", {}).get("content", "")).strip()
+
+
+class _CloudConsentMixin:
+    """Enforces explicit user opt-in before transmitting any text to hosted LLMs."""
+
+    is_cloud = True
+
+    def __init__(self, allow_cloud: bool, api_key_env: str) -> None:
+        self.allow_cloud = allow_cloud
+        self.api_key_env = api_key_env
+
+    @property
+    def is_available(self) -> bool:
+        return bool(self.allow_cloud and os.environ.get(self.api_key_env))
+
+    def _require_consent_and_key(self) -> str:
+        if not self.allow_cloud:
+            raise PermissionError(
+                "Cloud LLM usage is disabled by privacy settings. "
+                "Set `llm.allow_cloud_llm = true` in config.toml or FORGE_ALLOW_CLOUD_LLM=1."
+            )
+        api_key = os.environ.get(self.api_key_env)
+        if not api_key:
+            raise RuntimeError(f"Missing API key in environment variable '{self.api_key_env}'.")
+        return api_key
