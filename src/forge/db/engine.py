@@ -145,3 +145,45 @@ class DatabaseManager:
         with Session(self.engine) as sess:
             row = sess.get(ForgeMeta, key)
             return row.value if row else None
+    def set_meta(self, key: str, value: str) -> None:
+        """Upsert a key into forge_meta."""
+        with self.session() as sess:
+            row = sess.get(ForgeMeta, key)
+            if row is None:
+                sess.add(ForgeMeta(key=key, value=value))
+            else:
+                row.value = value
+                sess.add(row)
+    def ensure_vec_table(self, vector_dim: int, recreate: bool = False) -> bool:
+        """Ensure `memories_vec` exists with the target dimension."""
+        if vector_dim <= 0:
+            return False
+        with self.raw_connection() as conn:
+            if not self.vec_enabled:
+                return False
+            row = conn.execute(
+                "SELECT value FROM forge_meta WHERE key = 'active_vector_dim';"
+            ).fetchone()
+            existing_dim = row["value"] if row else None
+            if recreate or (existing_dim is not None and int(existing_dim) != vector_dim):
+                conn.execute("DROP TABLE IF EXISTS memories_vec;")
+            conn.execute(
+                f"""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
+                    memory_id text primary key,
+                    embedding float[{int(vector_dim)}] distance_metric=cosine
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO forge_meta(key, value) VALUES ('active_vector_dim', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """,
+                (str(vector_dim),),
+            )
+            conn.commit()
+        return True
+    def upsert_vec_embedding(self, memory_id: str, vector: list[float]) -> bool:
+        """Insert or replace a single memory vector inside `memories_vec`."""
+        return self.upsert_vec_embeddings_batch([(memory_id, vector)])
