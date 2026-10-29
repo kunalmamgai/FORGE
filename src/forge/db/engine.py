@@ -87,3 +87,34 @@ class DatabaseManager:
         conn.execute("PRAGMA busy_timeout=5000;")
         self._try_load_vec(conn)
         return conn
+    @contextmanager
+    def session(self) -> Iterator[Session]:
+        """Yield a SQLModel session with automatic commit/rollback on exit."""
+        with Session(self.engine) as sess:
+            try:
+                yield sess
+                sess.commit()
+            except Exception:
+                sess.rollback()
+                raise
+    def initialize(self) -> None:
+        """Create relational tables, run additive migrations, and ensure FTS5 exists."""
+        SQLModel.metadata.create_all(self.engine)
+        with self.raw_connection() as conn:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    memory_id UNINDEXED,
+                    title,
+                    project,
+                    summary,
+                    body,
+                    lesson,
+                    tags,
+                    entities,
+                    artifacts,
+                    tokenize='porter unicode61'
+                );
+                """
+            )
+            conn.commit()
