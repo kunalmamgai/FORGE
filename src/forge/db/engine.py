@@ -118,3 +118,30 @@ class DatabaseManager:
                 """
             )
             conn.commit()
+    def _run_migrations(self) -> None:
+        """Apply idempotent, zero-data-loss schema migrations for existing SQLite DBs."""
+        with self.raw_connection() as conn:
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(memories);").fetchall()}
+            if "deleted_at" not in cols:
+                conn.execute("ALTER TABLE memories ADD COLUMN deleted_at DATETIME;")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_memories_deleted_at ON memories (deleted_at);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_memory_links_source_id ON memory_links (source_id);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_memory_links_target_id ON memory_links (target_id);"
+            )
+            conn.execute(
+                """
+                INSERT INTO forge_meta(key, value) VALUES ('schema_version', '2')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """
+            )
+            conn.commit()
+    def get_meta(self, key: str) -> str | None:
+        """Read a key from forge_meta."""
+        with Session(self.engine) as sess:
+            row = sess.get(ForgeMeta, key)
+            return row.value if row else None
