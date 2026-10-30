@@ -187,3 +187,109 @@ class DatabaseManager:
     def upsert_vec_embedding(self, memory_id: str, vector: list[float]) -> bool:
         """Insert or replace a single memory vector inside `memories_vec`."""
         return self.upsert_vec_embeddings_batch([(memory_id, vector)])
+    def upsert_vec_embeddings_batch(self, items: list[tuple[str, list[float]]]) -> bool:
+        """Insert or replace multiple memory vectors in a single transaction."""
+        valid = [(mid, vec) for mid, vec in items if vec]
+        if not valid:
+            return False
+        dim = len(valid[0][1])
+        if not self.ensure_vec_table(dim):
+            return False
+        with self.raw_connection() as conn:
+            if not self.vec_enabled:
+                return False
+            for memory_id, vec in valid:
+                conn.execute("DELETE FROM memories_vec WHERE memory_id = ?;", (memory_id,))
+                conn.execute(
+                    "INSERT INTO memories_vec(memory_id, embedding) VALUES (?, ?);",
+                    (memory_id, pack_vector(vec)),
+                )
+            conn.commit()
+        return True
+    def save_embeddings_batch(
+        self,
+        items: list[tuple[str, str, list[float]]],
+        *,
+        model_name: str,
+        embedding_version: str,
+        chunking_strategy: str,
+    ) -> int:
+        """Persist MemoryEmbedding rows, update Memory.embedding_id, and sync `memories_vec`."""
+        valid = [(mid, thash, vec) for mid, thash, vec in items if vec]
+        if not valid:
+            return 0
+        dim = len(valid[0][2])
+        with self.session() as sess:
+            for mid, thash, vec in valid:
+                emb_row = MemoryEmbedding(
+                    memory_id=mid,
+                    model_name=model_name,
+                    vector_dim=dim,
+                    embedding_version=embedding_version,
+                    chunking_strategy=chunking_strategy,
+                    text_hash=thash,
+                    vector_blob=pack_vector(vec),
+                )
+                sess.add(emb_row)
+                sess.flush()
+                db_mem = sess.get(Memory, mid)
+                if db_mem is not None:
+                    db_mem.embedding_id = emb_row.id
+                    sess.add(db_mem)
+
+        self.set_meta("active_embedding_model", model_name)
+        self.set_meta("active_embedding_version", embedding_version)
+        self.upsert_vec_embeddings_batch([(mid, vec) for mid, _thash, vec in valid])
+        return len(valid)
+    @staticmethod
+    def get_or_create_artifact(
+        sess: Session,
+        *,
+        kind: str,
+        repo: str | None = None,
+        sha: str | None = None,
+        external_id: str | None = None,
+        uri: str | None = None,
+        author: str | None = None,
+        timestamp: datetime | None = None,
+        metadata_json: str = "{}",
+    ) -> Artifact:
+        """Fetch an existing matching Artifact or create and flush a new one."""
+        stmt = select(Artifact).where(Artifact.kind == kind)
+        if sha and repo:
+            stmt = stmt.where(Artifact.repo == repo, Artifact.sha == sha)
+        elif external_id and repo:
+            stmt = stmt.where(Artifact.repo == repo, Artifact.external_id == external_id)
+        elif uri:
+            stmt = stmt.where(Artifact.uri == uri)
+        elif external_id:
+            stmt = stmt.where(Artifact.external_id == external_id)
+        existing = sess.exec(stmt).first()
+        if existing is not None:
+            return existing
+        art = Artifact(
+            kind=kind,
+            repo=repo,
+            sha=sha,
+            external_id=external_id,
+            uri=uri,
+            author=author,
+            timestamp=timestamp,
+            metadata_json=metadata_json,
+        )
+        sess.add(art)
+        sess.flush()
+        return art
+    @staticmethod
+    def get_or_create_entity(sess: Session, kind: str, name: str) -> Entity:
+        """Fetch an existing Entity by `(kind, canonical_name)` or create a new one."""
+        canonical = name.strip().lower()
+        existing = sess.exec(
+            select(Entity).where(Entity.kind == kind, Entity.canonical_name == canonical)
+        ).first()
+        if existing is not None:
+            return existing
+        ent = Entity(kind=kind, name=name.strip(), canonical_name=canonical)
+        sess.add(ent)
+        sess.flush()
+        return ent
