@@ -293,3 +293,91 @@ class DatabaseManager:
         sess.add(ent)
         sess.flush()
         return ent
+    def delete_vec_embedding(self, memory_id: str) -> None:
+        """Delete a memory vector if `memories_vec` exists."""
+        with self.raw_connection() as conn:
+            if not self.vec_enabled:
+                return
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec';"
+            ).fetchone()
+            if exists:
+                conn.execute("DELETE FROM memories_vec WHERE memory_id = ?;", (memory_id,))
+                conn.commit()
+    def sync_memory_fts(self, memory_id: str) -> None:
+        """Refresh the FTS5 index document for a single Memory and its linked graph nodes."""
+        with Session(self.engine) as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None or mem.deleted_at is not None:
+                self.delete_memory_fts(memory_id)
+                return
+
+            entity_names = [
+                row.name
+                for row in sess.exec(
+                    select(Entity)
+                    .join(MemoryEntity, MemoryEntity.entity_id == Entity.id)
+                    .where(
+                        MemoryEntity.memory_id == memory_id,
+                        MemoryEntity.status == EntityLinkStatus.CONFIRMED.value,
+                    )
+                ).all()
+            ]
+            artifacts = sess.exec(
+                select(Artifact)
+                .join(MemoryArtifact, MemoryArtifact.artifact_id == Artifact.id)
+                .where(MemoryArtifact.memory_id == memory_id)
+            ).all()
+
+        artifact_terms: list[str] = []
+        for art in artifacts:
+            for val in (art.kind, art.repo, art.sha, art.external_id, art.uri):
+                if val:
+                    artifact_terms.append(val)
+
+        body_parts = [p for p in (mem.what_happened, mem.fix, mem.raw_content) if p]
+        tags_text = " ".join(json.loads(mem.tags_json)) if mem.tags_json else ""
+
+        with self.raw_connection() as conn:
+            conn.execute("DELETE FROM memories_fts WHERE memory_id = ?;", (memory_id,))
+            conn.execute(
+                """
+                INSERT INTO memories_fts(
+                    memory_id, title, project, summary, body, lesson, tags, entities, artifacts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    mem.id,
+                    mem.title or "",
+                    mem.project or "",
+                    mem.summary or "",
+                    "\n".join(body_parts),
+                    mem.lesson or "",
+                    tags_text,
+                    " ".join(entity_names),
+                    " ".join(artifact_terms),
+                ),
+            )
+            conn.commit()
+    def delete_memory_fts(self, memory_id: str) -> None:
+        """Remove a memory document from FTS5."""
+        with self.raw_connection() as conn:
+            conn.execute("DELETE FROM memories_fts WHERE memory_id = ?;", (memory_id,))
+            conn.commit()
+    def rebuild_fts(self) -> int:
+        """Rebuild the entire FTS5 index from active non-deleted relational rows."""
+        with self.raw_connection() as conn:
+            conn.execute("DELETE FROM memories_fts;")
+            conn.commit()
+        with Session(self.engine) as sess:
+            ids = list(
+                sess.exec(
+                    select(Memory.id).where(
+                        Memory.deleted_at.is_(None),
+                        Memory.status == "approved",
+                    )
+                ).all()
+            )
+        for mid in ids:
+            self.sync_memory_fts(mid)
+        return len(ids)
