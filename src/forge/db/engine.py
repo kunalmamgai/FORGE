@@ -44,6 +44,7 @@ def unpack_vector(blob: bytes) -> list[float]:
 
 class DatabaseManager:
     """Manages SQLite engine, FTS5 virtual table, and sqlite-vec vector table."""
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,6 +55,7 @@ class DatabaseManager:
         )
         self._register_sqlite_listeners()
         self.initialize()
+
     def _register_sqlite_listeners(self) -> None:
         @event.listens_for(self.engine, "connect")
         def _on_connect(dbapi_conn: sqlite3.Connection, _record: object) -> None:
@@ -64,6 +66,7 @@ class DatabaseManager:
             cursor.execute("PRAGMA busy_timeout=5000;")
             cursor.close()
             self._try_load_vec(dbapi_conn)
+
     def _try_load_vec(self, conn: sqlite3.Connection) -> bool:
         if sqlite_vec is None:
             return False
@@ -79,6 +82,7 @@ class DatabaseManager:
             except Exception:
                 pass
             return False
+
     def raw_connection(self) -> sqlite3.Connection:
         """Open a direct sqlite3 connection configured with foreign keys and sqlite-vec."""
         conn = sqlite3.connect(self.db_path, timeout=15.0)
@@ -87,6 +91,7 @@ class DatabaseManager:
         conn.execute("PRAGMA busy_timeout=5000;")
         self._try_load_vec(conn)
         return conn
+
     @contextmanager
     def session(self) -> Iterator[Session]:
         """Yield a SQLModel session with automatic commit/rollback on exit."""
@@ -97,6 +102,7 @@ class DatabaseManager:
             except Exception:
                 sess.rollback()
                 raise
+
     def initialize(self) -> None:
         """Create relational tables, run additive migrations, and ensure FTS5 exists."""
         SQLModel.metadata.create_all(self.engine)
@@ -118,6 +124,7 @@ class DatabaseManager:
                 """
             )
             conn.commit()
+
     def _run_migrations(self) -> None:
         """Apply idempotent, zero-data-loss schema migrations for existing SQLite DBs."""
         with self.raw_connection() as conn:
@@ -140,11 +147,13 @@ class DatabaseManager:
                 """
             )
             conn.commit()
+
     def get_meta(self, key: str) -> str | None:
         """Read a key from forge_meta."""
         with Session(self.engine) as sess:
             row = sess.get(ForgeMeta, key)
             return row.value if row else None
+
     def set_meta(self, key: str, value: str) -> None:
         """Upsert a key into forge_meta."""
         with self.session() as sess:
@@ -154,6 +163,7 @@ class DatabaseManager:
             else:
                 row.value = value
                 sess.add(row)
+
     def ensure_vec_table(self, vector_dim: int, recreate: bool = False) -> bool:
         """Ensure `memories_vec` exists with the target dimension."""
         if vector_dim <= 0:
@@ -184,9 +194,11 @@ class DatabaseManager:
             )
             conn.commit()
         return True
+
     def upsert_vec_embedding(self, memory_id: str, vector: list[float]) -> bool:
         """Insert or replace a single memory vector inside `memories_vec`."""
         return self.upsert_vec_embeddings_batch([(memory_id, vector)])
+
     def upsert_vec_embeddings_batch(self, items: list[tuple[str, list[float]]]) -> bool:
         """Insert or replace multiple memory vectors in a single transaction."""
         valid = [(mid, vec) for mid, vec in items if vec]
@@ -206,6 +218,7 @@ class DatabaseManager:
                 )
             conn.commit()
         return True
+
     def save_embeddings_batch(
         self,
         items: list[tuple[str, str, list[float]]],
@@ -241,6 +254,7 @@ class DatabaseManager:
         self.set_meta("active_embedding_version", embedding_version)
         self.upsert_vec_embeddings_batch([(mid, vec) for mid, _thash, vec in valid])
         return len(valid)
+
     @staticmethod
     def get_or_create_artifact(
         sess: Session,
@@ -280,6 +294,7 @@ class DatabaseManager:
         sess.add(art)
         sess.flush()
         return art
+
     @staticmethod
     def get_or_create_entity(sess: Session, kind: str, name: str) -> Entity:
         """Fetch an existing Entity by `(kind, canonical_name)` or create a new one."""
@@ -293,6 +308,7 @@ class DatabaseManager:
         sess.add(ent)
         sess.flush()
         return ent
+
     def delete_vec_embedding(self, memory_id: str) -> None:
         """Delete a memory vector if `memories_vec` exists."""
         with self.raw_connection() as conn:
@@ -304,11 +320,12 @@ class DatabaseManager:
             if exists:
                 conn.execute("DELETE FROM memories_vec WHERE memory_id = ?;", (memory_id,))
                 conn.commit()
+
     def sync_memory_fts(self, memory_id: str) -> None:
         """Refresh the FTS5 index document for a single Memory and its linked graph nodes."""
         with Session(self.engine) as sess:
             mem = sess.get(Memory, memory_id)
-            if mem is None or mem.deleted_at is not None:
+            if mem is None:
                 self.delete_memory_fts(memory_id)
                 return
 
@@ -359,11 +376,13 @@ class DatabaseManager:
                 ),
             )
             conn.commit()
+
     def delete_memory_fts(self, memory_id: str) -> None:
         """Remove a memory document from FTS5."""
         with self.raw_connection() as conn:
             conn.execute("DELETE FROM memories_fts WHERE memory_id = ?;", (memory_id,))
             conn.commit()
+
     def rebuild_fts(self) -> int:
         """Rebuild the entire FTS5 index from active non-deleted relational rows."""
         with self.raw_connection() as conn:
@@ -371,13 +390,22 @@ class DatabaseManager:
             conn.commit()
         with Session(self.engine) as sess:
             ids = list(
-                sess.exec(
-                    select(Memory.id).where(
-                        Memory.deleted_at.is_(None),
-                        Memory.status == "approved",
-                    )
-                ).all()
+                sess.exec(select(Memory.id)).all()
             )
         for mid in ids:
             self.sync_memory_fts(mid)
         return len(ids)
+
+    def clear_active_embeddings(self) -> None:
+        """Drop `memories_vec` prior to a full reindex."""
+        with self.raw_connection() as conn:
+            conn.execute("DROP TABLE IF EXISTS memories_vec;")
+            conn.commit()
+
+    def count_embeddings(self, model_name: str | None = None) -> int:
+        """Count stored MemoryEmbedding rows, optionally filtered by model."""
+        with Session(self.engine) as sess:
+            stmt = select(MemoryEmbedding)
+            if model_name:
+                stmt = stmt.where(MemoryEmbedding.model_name == model_name)
+            return len(sess.exec(stmt).all())
