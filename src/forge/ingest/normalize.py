@@ -173,3 +173,80 @@ def parse_evidence_spec(raw: str, default_project: str | None = None) -> Evidenc
             return EvidenceSpec(kind=ArtifactKind.URL.value, uri=val)
 
     return EvidenceSpec(kind=ArtifactKind.NOTE.value, external_id=spec)
+
+
+def render_editor_template(
+    *,
+    memory_type: str = MemoryType.BUG.value,
+    project: str | None = None,
+) -> str:
+    """Generate a structured YAML-frontmatter Markdown template for `$EDITOR`."""
+    frontmatter = {
+        "type": memory_type,
+        "title": "",
+        "project": project or "",
+        "technologies": [],
+        "tags": [],
+        "outcome": Outcome.SOLVED.value,
+        "difficulty": 3,
+        "visibility": Visibility.SHAREABLE.value,
+        "evidence": ["commit:", "file:"],
+    }
+    dumped = yaml.safe_dump(frontmatter, sort_keys=False).strip()
+    return f"---\n{dumped}\n---\n\n## What happened\n\n## Fix\n\n## Lesson\n\n## Notes\n"
+
+
+def render_memory_markdown(
+    *,
+    memory_id: str,
+    title: str,
+    memory_type: str,
+    project: str | None,
+    occurred_at: datetime,
+    outcome: str,
+    difficulty: int | None,
+    visibility: str,
+    status: str,
+    tags: list[str],
+    technologies: list[str],
+    evidence_strings: list[str],
+    summary: str | None,
+    what_happened: str | None,
+    fix: str | None,
+    lesson: str | None,
+    raw_content: str,
+    include_empty_sections: bool = False,
+) -> str:
+    """Serialize a Memory into lossless YAML-frontmatter Markdown."""
+    frontmatter: dict[str, Any] = {
+        "id": memory_id,
+        "type": memory_type,
+        "title": title,
+        "project": project or "",
+        "occurred_at": occurred_at.isoformat(),
+        "outcome": outcome,
+        "visibility": visibility,
+        "status": status,
+        "tags": tags,
+        "technologies": technologies,
+        "evidence": evidence_strings,
+    }
+    if difficulty is not None:
+        frontmatter["difficulty"] = difficulty
+    if summary:
+        frontmatter["summary"] = summary
+
+    dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+    parts = [f"---\n{dumped}\n---\n", f"# {title}\n"]
+    if what_happened or include_empty_sections:
+        parts.append(f"## What happened\n{(what_happened or '').strip()}\n")
+    if fix or include_empty_sections:
+        parts.append(f"## Fix\n{(fix or '').strip()}\n")
+    if lesson or include_empty_sections:
+        parts.append(f"## Lesson\n{(lesson or '').strip()}\n")
+    if (raw_content and raw_content.strip()) or include_empty_sections:
+        parts.append(f"## Notes\n{(raw_content or '').strip()}\n")
+    if evidence_strings:
+        ev_lines = "\n".join(f"- {ev}" for ev in evidence_strings)
+        parts.append(f"## Evidence\n{ev_lines}\n")
+    return "\n".join(parts)
