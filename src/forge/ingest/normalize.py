@@ -90,3 +90,86 @@ def compute_content_hash(normalized_text: str, project: str | None = None) -> st
     proj = (project or "").strip().lower()
     payload = f"{proj}::{collapsed}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def parse_evidence_spec(raw: str, default_project: str | None = None) -> EvidenceSpec:
+    """Parse an evidence string such as `commit:3f8a2c1`, `pr:#42`, `file:app.py`, or URL."""
+    spec = raw.strip()
+    low = spec.lower()
+    if low.startswith(("http://", "https://")):
+        pr_match = re.search(r"github\.com/([^/]+/[^/]+)/pull/(\d+)", spec)
+        if pr_match:
+            return EvidenceSpec(
+                kind=ArtifactKind.PULL_REQUEST.value,
+                repo=pr_match.group(1),
+                external_id=f"#{pr_match.group(2)}",
+                uri=spec,
+            )
+        issue_match = re.search(r"github\.com/([^/]+/[^/]+)/issues/(\d+)", spec)
+        if issue_match:
+            return EvidenceSpec(
+                kind=ArtifactKind.ISSUE.value,
+                repo=issue_match.group(1),
+                external_id=f"#{issue_match.group(2)}",
+                uri=spec,
+            )
+        commit_match = re.search(r"github\.com/([^/]+/[^/]+)/commit/([0-9a-fA-F]{7,40})", spec)
+        if commit_match:
+            return EvidenceSpec(
+                kind=ArtifactKind.COMMIT.value,
+                repo=commit_match.group(1),
+                sha=commit_match.group(2),
+                external_id=commit_match.group(2)[:7],
+                uri=spec,
+            )
+        return EvidenceSpec(kind=ArtifactKind.URL.value, uri=spec)
+
+    if ":" in spec:
+        prefix, value = spec.split(":", 1)
+        p_low = prefix.strip().lower()
+        val = value.strip()
+        if p_low in {"commit", "sha"}:
+            repo = default_project
+            sha = val
+            if "@" in val:
+                repo, sha = val.split("@", 1)
+            return EvidenceSpec(
+                kind=ArtifactKind.COMMIT.value,
+                repo=repo,
+                sha=sha,
+                external_id=sha[:7],
+            )
+        if p_low in {"pr", "pull_request"}:
+            return EvidenceSpec(
+                kind=ArtifactKind.PULL_REQUEST.value,
+                repo=default_project,
+                external_id=val if val.startswith("#") else f"#{val}",
+            )
+        if p_low == "issue":
+            return EvidenceSpec(
+                kind=ArtifactKind.ISSUE.value,
+                repo=default_project,
+                external_id=val if val.startswith("#") else f"#{val}",
+            )
+        if p_low == "file":
+            return EvidenceSpec(
+                kind=ArtifactKind.FILE.value,
+                repo=default_project,
+                external_id=val,
+                uri=val,
+            )
+        if p_low == "repo":
+            return EvidenceSpec(
+                kind=ArtifactKind.REPO.value,
+                repo=val,
+                external_id=val,
+            )
+        if p_low == "note":
+            return EvidenceSpec(
+                kind=ArtifactKind.NOTE.value,
+                external_id=val,
+            )
+        if p_low == "url":
+            return EvidenceSpec(kind=ArtifactKind.URL.value, uri=val)
+
+    return EvidenceSpec(kind=ArtifactKind.NOTE.value, external_id=spec)
