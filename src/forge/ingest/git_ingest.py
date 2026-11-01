@@ -95,3 +95,23 @@ def _run_git(repo_path: Path, args: list[str]) -> str:
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"git {' '.join(args)} failed")
     return proc.stdout
+
+
+def _detect_technologies(file_paths: list[str]) -> list[str]:
+    techs: set[str] = set()
+    for raw in file_paths:
+        p = Path(raw)
+        name_low = p.name.lower()
+        if name_low in _FILENAME_TECH_MAP:
+            techs.add(_FILENAME_TECH_MAP[name_low])
+        ext_low = p.suffix.lower()
+        if ext_low in _EXTENSION_TECH_MAP:
+            techs.add(_EXTENSION_TECH_MAP[ext_low])
+    return sorted(techs)
+
+
+def _is_noise_commit(subject: str, patterns: list[re.Pattern[str]]) -> bool:
+    stripped = subject.strip()
+    if len(stripped) < 4:
+        return True
+    return any(pat.search(stripped) for pat in patterns)
