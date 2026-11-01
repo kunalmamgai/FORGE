@@ -201,5 +201,130 @@ def ingest_git_repo(
             ).first()
             if existing_commit is not None:
                 summary.skipped_duplicates += 1
+                continue
+
+            changed_files: list[str] = []
+            additions = 0
+            deletions = 0
+            for ln in numstat_lines:
+                parts = ln.split("\t")
+                if len(parts) == 3:
+                    add_s, del_s, fpath = parts
+                    if add_s.isdigit():
+                        additions += int(add_s)
+                    if del_s.isdigit():
+                        deletions += int(del_s)
+                    changed_files.append(fpath.strip())
+
+            occurred_at = datetime.fromisoformat(iso_date)
+            if occurred_at.tzinfo is None:
+                occurred_at = occurred_at.replace(tzinfo=UTC)
+            else:
+                occurred_at = occurred_at.astimezone(UTC)
+
+            subj_red = redactor.redact(subject)
+            body_red = redactor.redact(body)
+            summary.redactions_applied += subj_red.total_redactions + body_red.total_redactions
+
+            mem_type = MemoryType.COMMIT.value
+            outcome = Outcome.SOLVED.value
+            if _BUG_SUBJECT_RE.match(subj_red.text):
+                mem_type = MemoryType.BUG.value
+            elif _DECISION_SUBJECT_RE.match(subj_red.text):
+                mem_type = MemoryType.DECISION.value
+
+            files_preview = ", ".join(changed_files[:15])
+            if len(changed_files) > 15:
+                files_preview += f" (+{len(changed_files) - 15} more)"
+
+            raw_lines = [f"Commit {sha[:7]} by {author} (+{additions}/-{deletions})"]
+            if body_red.text:
+                raw_lines.append(body_red.text)
+            if files_preview:
+                raw_lines.append(f"Changed files: {files_preview}")
+            raw_content = "\n\n".join(raw_lines)
+
+            techs = _detect_technologies(changed_files)
+            normalized = normalize_memory_text(
+                title=subj_red.text,
+                raw_content=raw_content,
+                project=repo_name,
+                summary=subj_red.text,
+                technologies=techs,
+            )
+            c_hash = compute_content_hash(normalized, repo_name)
+
+            mem = Memory(
+                type=mem_type,
+                title=subj_red.text,
+                project=repo_name,
+                raw_content=raw_content,
+                normalized_text=normalized,
+                summary=subj_red.text,
+                outcome=outcome,
+                occurred_at=occurred_at,
+                source_type=SourceType.GIT.value,
+                source_uri=f"git://{repo_name}@{sha[:7]}",
+                content_hash=c_hash,
+                confidence=0.95,
+                importance=0.6
+                if mem_type in {MemoryType.BUG.value, MemoryType.DECISION.value}
+                else 0.45,
+                status=MemoryStatus.APPROVED.value,
+                visibility=visibility,
+            )
+            mem.set_tags(["git", *(t.lower() for t in techs)])
+            sess.add(mem)
+            sess.flush()
+
+            commit_art = db.get_or_create_artifact(
+                sess,
+                kind=ArtifactKind.COMMIT.value,
+                repo=repo_name,
+                sha=sha,
+                external_id=sha[:7],
+                author=author,
+                timestamp=occurred_at,
+                metadata_json=f'{{"additions": {additions}, "deletions": {deletions}}}',
+            )
+            sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=commit_art.id, role="source"))
+            sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=repo_art.id, role="repo"))
+
+            for fpath in changed_files[:20]:
+                file_art = db.get_or_create_artifact(
+                    sess,
+                    kind=ArtifactKind.FILE.value,
+                    repo=repo_name,
+                    external_id=fpath,
+                    uri=fpath,
+                )
+                sess.add(
+                    MemoryArtifact(memory_id=mem.id, artifact_id=file_art.id, role="modified_file")
+                )
+
+            sess.add(
+                MemoryEntity(
+                    memory_id=mem.id,
+                    entity_id=proj_entity.id,
+                    relation=EntityRelation.CONTRIBUTED_TO.value,
+                    status=EntityLinkStatus.CONFIRMED.value,
+                    source="git",
+                )
+            )
+            for tech in techs:
+                t_ent = db.get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, tech)
+                sess.add(
+                    MemoryEntity(
+                        memory_id=mem.id,
+                        entity_id=t_ent.id,
+                        relation=EntityRelation.USED.value,
+                        status=EntityLinkStatus.CONFIRMED.value,
+                        source="git",
+                    )
+                )
+
+            summary.imported_count += 1
+            summary.imported_ids.append(mem.id)
+            pending_embed.append((mem.id, c_hash, normalized))
 
     return summary
