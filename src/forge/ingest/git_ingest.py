@@ -115,3 +115,91 @@ def _is_noise_commit(subject: str, patterns: list[re.Pattern[str]]) -> bool:
     if len(stripped) < 4:
         return True
     return any(pat.search(stripped) for pat in patterns)
+
+
+def ingest_git_repo(
+    *,
+    db: DatabaseManager,
+    redactor: SecretRedactor,
+    git_config: GitIngestConfig,
+    embedding_provider: EmbeddingProvider,
+    repo_path: Path,
+    project: str | None = None,
+    limit: int | None = None,
+    since: str | None = None,
+    include_all: bool = False,
+    visibility: str = Visibility.SHAREABLE.value,
+    embedding_version: str = "v1",
+    chunking_strategy: str = "whole_memory_v1",
+) -> GitIngestSummary:
+    """Ingest commits from a local git repository into Forge memories & artifacts."""
+    root_str = _run_git(repo_path, ["rev-parse", "--show-toplevel"]).strip()
+    root_path = Path(root_str).resolve()
+    repo_name = (project or root_path.name).strip()
+
+    log_args = [
+        "log",
+        f"--max-count={limit or git_config.default_limit}",
+        "--date=iso-strict",
+        "--pretty=format:%x1e%H%x1f%an%x1f%aI%x1f%s%x1f%b%x1f%P",
+        "--numstat",
+    ]
+    if git_config.skip_merge_commits and not include_all:
+        log_args.insert(1, "--no-merges")
+    if since:
+        log_args.append(f"--since={since}")
+
+    raw_log = _run_git(root_path, log_args)
+    summary = GitIngestSummary(repo_name=repo_name, repo_root=str(root_path))
+    noise_res = [re.compile(p, re.IGNORECASE) for p in git_config.noise_patterns]
+
+    records = [rec for rec in raw_log.split("\x1e") if rec.strip()]
+    pending_embed: list[tuple[str, str, str]] = []
+
+    with db.session() as sess:
+        repo_art = db.get_or_create_artifact(
+            sess,
+            kind=ArtifactKind.REPO.value,
+            repo=repo_name,
+            external_id=repo_name,
+            uri=root_path.as_uri(),
+        )
+        proj_entity = db.get_or_create_entity(sess, EntityKind.PROJECT.value, repo_name)
+
+        for rec in records:
+            summary.scanned_commits += 1
+            header_and_stats = rec.split("\x1f")
+            if len(header_and_stats) < 6:
+                continue
+            sha = header_and_stats[0].strip()
+            author = header_and_stats[1].strip()
+            iso_date = header_and_stats[2].strip()
+            subject = header_and_stats[3].strip()
+            rest = header_and_stats[5]
+            # Body is field 4; field 5 has parents followed by optional newline + numstat lines
+            body = header_and_stats[4].strip()
+            rest_lines = rest.splitlines()
+            parents = rest_lines[0].strip().split() if rest_lines else []
+            numstat_lines = [ln for ln in rest_lines[1:] if ln.strip()]
+
+            if not include_all and len(parents) > 1:
+                summary.skipped_noise += 1
+                continue
+            if not include_all and _is_noise_commit(subject, noise_res):
+                summary.skipped_noise += 1
+                continue
+
+            # Deduplicate strictly by repo + SHA
+            existing_commit = sess.exec(
+                select(Artifact)
+                .join(MemoryArtifact, MemoryArtifact.artifact_id == Artifact.id)
+                .where(
+                    Artifact.kind == ArtifactKind.COMMIT.value,
+                    Artifact.repo == repo_name,
+                    Artifact.sha == sha,
+                )
+            ).first()
+            if existing_commit is not None:
+                summary.skipped_duplicates += 1
+
+    return summary
