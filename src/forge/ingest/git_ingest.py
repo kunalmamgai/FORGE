@@ -327,4 +327,27 @@ def ingest_git_repo(
             summary.imported_ids.append(mem.id)
             pending_embed.append((mem.id, c_hash, normalized))
 
+    # Index FTS5 and embeddings outside the main relational write transaction
+    for mid, _chash, _norm in pending_embed:
+        db.sync_memory_fts(mid)
+
+    if pending_embed and embedding_provider.is_available:
+        try:
+            texts = [norm for _mid, _chash, norm in pending_embed]
+            vectors = embedding_provider.embed_documents(texts)
+            if vectors and len(vectors) == len(pending_embed):
+                batch = [
+                    (mid, chash, vec)
+                    for (mid, chash, _norm), vec in zip(pending_embed, vectors, strict=True)
+                ]
+                db.save_embeddings_batch(
+                    batch,
+                    model_name=embedding_provider.model_name,
+                    embedding_version=embedding_version,
+                    chunking_strategy=chunking_strategy,
+                )
+        except Exception:
+            # Graceful FTS-only fallback if local embedding model fails/unavailable
+            pass
+
     return summary
