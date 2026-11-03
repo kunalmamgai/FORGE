@@ -113,3 +113,167 @@ class HybridRetriever:
         self.embedding_provider = embedding_provider
         self.config = retrieval_config
         self.reranker = reranker
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        filters: SearchFilters | None = None,
+        mode: str = "hybrid",
+        log_search: bool = True,
+    ) -> list[SearchHit]:
+        """Run hybrid search and return hydrated, ranked hits."""
+        t0 = time.perf_counter()
+        active_filters = filters or SearchFilters()
+        query_stripped = (query or "").strip()
+
+        eligible_memories = self._load_filtered_memories(active_filters)
+        if not eligible_memories:
+            self._record_log(query_stripped, mode, t0, [])
+            return []
+
+        eligible_map = {m.id: m for m in eligible_memories}
+        pool_size = max(limit * 6, 40)
+
+        if not query_stripped:
+            ordered = sorted(
+                eligible_memories,
+                key=lambda m: _ensure_utc(m.occurred_at),
+                reverse=True,
+            )[:limit]
+            hits = self._hydrate_hits(
+                [(m, 1.0, ScoreBreakdown(final_score=1.0)) for m in ordered],
+                require_evidence=active_filters.require_evidence,
+            )
+            self._record_log(query_stripped, mode, t0, hits)
+            return hits
+
+        fts_ranks: dict[str, int] = {}
+        if mode in {"hybrid", "fts"}:
+            fts_ranks = self._fts_search(query_stripped, eligible_map, limit=pool_size)
+
+        vec_ranks: dict[str, int] = {}
+        if mode in {"hybrid", "vector"} and self.embedding_provider.is_available:
+            vec_ranks = self._vector_search(query_stripped, eligible_map, limit=pool_size)
+
+        candidate_ids = set(fts_ranks) | set(vec_ranks)
+        if not candidate_ids:
+            # Substring fallback for non-tokenized symbols when FTS/vec yield nothing
+            low_q = query_stripped.lower()
+            fallback_matches = [
+                m
+                for m in eligible_memories
+                if low_q in m.title.lower()
+                or low_q in m.normalized_text.lower()
+                or (m.lesson and low_q in m.lesson.lower())
+            ]
+            fallback_matches.sort(key=lambda m: _ensure_utc(m.occurred_at), reverse=True)
+            hits = self._hydrate_hits(
+                [(m, 0.25, ScoreBreakdown(final_score=0.25)) for m in fallback_matches[:limit]],
+                require_evidence=active_filters.require_evidence,
+            )
+            self._record_log(query_stripped, mode, t0, hits)
+            return hits
+
+        now = datetime.now(UTC)
+        k = max(self.config.rrf_k, 1)
+        half_life = max(self.config.recency_half_life_days, 1.0)
+        scored: list[tuple[Memory, float, ScoreBreakdown]] = []
+
+        for mid in candidate_ids:
+            mem = eligible_map[mid]
+            f_rank = fts_ranks.get(mid)
+            v_rank = vec_ranks.get(mid)
+            f_score = ((k + 1.0) / (k + f_rank)) if f_rank is not None else 0.0
+            v_score = ((k + 1.0) / (k + v_rank)) if v_rank is not None else 0.0
+
+            age_days = max((now - _ensure_utc(mem.occurred_at)).total_seconds() / 86400.0, 0.0)
+            recency_score = math.exp(-math.log(2.0) * age_days / half_life)
+            importance_score = min(max(mem.importance * mem.confidence, 0.0), 1.0)
+
+            total = (
+                self.config.fts_weight * f_score
+                + self.config.vector_weight * v_score
+                + self.config.recency_weight * recency_score
+                + self.config.importance_weight * importance_score
+            )
+            breakdown = ScoreBreakdown(
+                fts_rank=f_rank,
+                vec_rank=v_rank,
+                fts_score=round(f_score, 4),
+                vec_score=round(v_score, 4),
+                recency_score=round(recency_score, 4),
+                importance_score=round(importance_score, 4),
+                final_score=round(total, 4),
+            )
+            scored.append((mem, total, breakdown))
+
+        scored.sort(key=lambda item: item[1], reverse=True)
+
+        if self.reranker is not None and self.reranker.provider_name != "none" and len(scored) > 1:
+            top_slice = scored[: max(limit * 2, 10)]
+            reranked = self.reranker.rerank(
+                query_stripped,
+                [(m.id, f"{m.title}\n{m.normalized_text}") for m, _, _ in top_slice],
+            )
+            rerank_map = dict(reranked)
+            for _mem, _score, bd in top_slice:
+                if _mem.id in rerank_map:
+                    bd.rerank_score = round(rerank_map[_mem.id], 4)
+            top_slice.sort(
+                key=lambda item: (
+                    rerank_map.get(item[0].id, 0.0),
+                    item[1],
+                ),
+                reverse=True,
+            )
+            scored = top_slice + scored[len(top_slice) :]
+
+        hits = self._hydrate_hits(
+            scored[: limit * 2] if active_filters.require_evidence else scored[:limit],
+            require_evidence=active_filters.require_evidence,
+        )[:limit]
+
+        if log_search:
+            self._record_log(query_stripped, mode, t0, hits)
+        return hits
+    def _load_filtered_memories(self, filters: SearchFilters) -> list[Memory]:
+        with Session(self.db.engine) as sess:
+            stmt = select(Memory)
+            if filters.statuses:
+                stmt = stmt.where(Memory.status.in_(list(filters.statuses)))
+            if filters.visibilities:
+                stmt = stmt.where(Memory.visibility.in_(list(filters.visibilities)))
+            if filters.project:
+                stmt = stmt.where(Memory.project == filters.project)
+            if filters.memory_type:
+                stmt = stmt.where(Memory.type == filters.memory_type)
+            if filters.outcome:
+                stmt = stmt.where(Memory.outcome == filters.outcome)
+            if filters.since:
+                stmt = stmt.where(Memory.occurred_at >= _ensure_utc(filters.since))
+            if filters.until:
+                stmt = stmt.where(Memory.occurred_at <= _ensure_utc(filters.until))
+
+            rows = list(sess.exec(stmt).all())
+
+            if filters.tech:
+                tech_low = filters.tech.strip().lower()
+                linked_ids = set(
+                    sess.exec(
+                        select(MemoryEntity.memory_id)
+                        .join(Entity, Entity.id == MemoryEntity.entity_id)
+                        .where(
+                            MemoryEntity.status == EntityLinkStatus.CONFIRMED.value,
+                            Entity.canonical_name == tech_low,
+                        )
+                    ).all()
+                )
+                filtered: list[Memory] = []
+                for mem in rows:
+                    in_tags = any(t.lower() == tech_low for t in mem.tags)
+                    if mem.id in linked_ids or in_tags or tech_low in mem.normalized_text.lower():
+                        filtered.append(mem)
+                return filtered
+
+            return rows
