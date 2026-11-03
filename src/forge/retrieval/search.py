@@ -277,3 +277,35 @@ class HybridRetriever:
                 return filtered
 
             return rows
+    def _fts_search(
+        self, query: str, eligible_map: dict[str, Memory], limit: int
+    ) -> dict[str, int]:
+        fts_expr = build_fts_query(query)
+        if not fts_expr:
+            return {}
+        ranks: dict[str, int] = {}
+        with self.db.raw_connection() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT memory_id,
+                           bm25(memories_fts, 3.0, 2.0, 2.0, 1.0, 2.0, 2.0, 1.5, 1.5) AS rank_score
+                    FROM memories_fts
+                    WHERE memories_fts MATCH ?
+                    ORDER BY rank_score
+                    LIMIT ?;
+                    """,
+                    (fts_expr, max(limit * 3, 60)),
+                ).fetchall()
+            except Exception:
+                return {}
+
+        rank_idx = 1
+        for row in rows:
+            mid = row["memory_id"]
+            if mid in eligible_map and mid not in ranks:
+                ranks[mid] = rank_idx
+                rank_idx += 1
+                if rank_idx > limit:
+                    break
+        return ranks
