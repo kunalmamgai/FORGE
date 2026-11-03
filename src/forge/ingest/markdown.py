@@ -175,3 +175,84 @@ def export_memories_markdown(
 
     bundle = "\n\n---\n\n".join(md for _, md in rendered_docs)
     return bundle, len(rendered_docs)
+
+
+def export_memories_json(
+    db: DatabaseManager,
+    *,
+    output_path: Path | None = None,
+    project: str | None = None,
+    include_private: bool = False,
+    include_sensitive: bool = False,
+    include_drafts: bool = False,
+) -> tuple[str, int]:
+    """Export memories, artifacts, and confirmed entities as structured JSON."""
+    records = _load_export_records(
+        db,
+        project=project,
+        include_private=include_private,
+        include_sensitive=include_sensitive,
+        include_drafts=include_drafts,
+    )
+    payload = []
+    for rec in records:
+        mem: Memory = rec["memory"]
+        payload.append(
+            {
+                "id": mem.id,
+                "type": mem.type,
+                "title": mem.title,
+                "project": mem.project,
+                "occurred_at": mem.occurred_at.isoformat(),
+                "created_at": mem.created_at.isoformat(),
+                "outcome": mem.outcome,
+                "difficulty": mem.difficulty,
+                "visibility": mem.visibility,
+                "status": mem.status,
+                "tags": mem.tags,
+                "summary": mem.summary,
+                "what_happened": mem.what_happened,
+                "fix": mem.fix,
+                "lesson": mem.lesson,
+                "raw_content": mem.raw_content,
+                "artifacts": [
+                    {
+                        "id": a.id,
+                        "kind": a.kind,
+                        "repo": a.repo,
+                        "sha": a.sha,
+                        "external_id": a.external_id,
+                        "uri": a.uri,
+                        "author": a.author,
+                    }
+                    for a in rec["artifacts"]
+                ],
+                "entities": [
+                    {
+                        "id": e.id,
+                        "kind": e.kind,
+                        "name": e.name,
+                        "relation": link.relation,
+                        "weight": link.weight,
+                    }
+                    for e, link in rec["entities"]
+                ],
+            }
+        )
+    text = json.dumps({"memories": payload, "count": len(payload)}, indent=2)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(text, encoding="utf-8")
+    return text, len(payload)
+
+
+def import_markdown_path(path: Path) -> list[ParsedMemoryDraft]:
+    """Read one Markdown file or recursively read `.md` files in a directory."""
+    files = [path] if path.is_file() else sorted(path.rglob("*.md"))
+    drafts: list[ParsedMemoryDraft] = []
+    for fpath in files:
+        content = fpath.read_text(encoding="utf-8")
+        chunks = [c.strip() for c in content.split("<!-- forge-memory-separator -->") if c.strip()]
+        for chunk in chunks:
+            drafts.append(parse_markdown_memory(chunk, source_uri=fpath.resolve().as_uri()))
+    return drafts
