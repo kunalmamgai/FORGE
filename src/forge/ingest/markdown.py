@@ -118,3 +118,60 @@ def _load_export_records(
             }
         )
     return records
+
+
+def export_memories_markdown(
+    db: DatabaseManager,
+    *,
+    output_path: Path | None = None,
+    project: str | None = None,
+    include_private: bool = False,
+    include_sensitive: bool = False,
+    include_drafts: bool = False,
+) -> tuple[str, int]:
+    """Export memories as Markdown (single bundle or per-memory files if output_path is a dir)."""
+    records = _load_export_records(
+        db,
+        project=project,
+        include_private=include_private,
+        include_sensitive=include_sensitive,
+        include_drafts=include_drafts,
+    )
+    rendered_docs: list[tuple[dict[str, Any], str]] = []
+    for rec in records:
+        mem: Memory = rec["memory"]
+        md = render_memory_markdown(
+            memory_id=mem.id,
+            title=mem.title,
+            memory_type=mem.type,
+            project=mem.project,
+            occurred_at=mem.occurred_at,
+            outcome=mem.outcome,
+            difficulty=mem.difficulty,
+            visibility=mem.visibility,
+            status=mem.status,
+            tags=mem.tags,
+            technologies=rec["technologies"],
+            evidence_strings=rec["evidence_strings"],
+            summary=mem.summary,
+            what_happened=mem.what_happened,
+            fix=mem.fix,
+            lesson=mem.lesson,
+            raw_content=mem.raw_content,
+        )
+        rendered_docs.append((rec, md))
+
+    if output_path is not None:
+        if output_path.suffix.lower() == ".md":
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            combined = "\n\n<!-- forge-memory-separator -->\n\n".join(md for _, md in rendered_docs)
+            output_path.write_text(combined, encoding="utf-8")
+        else:
+            output_path.mkdir(parents=True, exist_ok=True)
+            for rec, md in rendered_docs:
+                mem = rec["memory"]
+                fname = f"{mem.occurred_at.strftime('%Y-%m-%d')}_{mem.id}_{_slugify(mem.title)}.md"
+                (output_path / fname).write_text(md, encoding="utf-8")
+
+    bundle = "\n\n---\n\n".join(md for _, md in rendered_docs)
+    return bundle, len(rendered_docs)
