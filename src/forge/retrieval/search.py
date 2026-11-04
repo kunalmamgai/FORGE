@@ -309,3 +309,77 @@ class HybridRetriever:
                 if rank_idx > limit:
                     break
         return ranks
+    def _vector_search(
+        self, query: str, eligible_map: dict[str, Memory], limit: int
+    ) -> dict[str, int]:
+        try:
+            q_vec = self.embedding_provider.embed_query(query)
+        except Exception:
+            return {}
+        if not q_vec:
+            return {}
+
+        # Primary: sqlite-vec virtual table when dimension matches active index
+        active_dim = self.db.get_meta("active_vector_dim")
+        active_model = self.db.get_meta("active_embedding_model")
+        if (
+            self.db.vec_enabled
+            and active_dim is not None
+            and int(active_dim) == len(q_vec)
+            and (active_model is None or active_model == self.embedding_provider.model_name)
+        ):
+            with self.db.raw_connection() as conn:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec';"
+                ).fetchone()
+                if has_table:
+                    try:
+                        rows = conn.execute(
+                            """
+                            SELECT memory_id, distance
+                            FROM memories_vec
+                            WHERE embedding MATCH ?
+                              AND k = ?
+                            ORDER BY distance;
+                            """,
+                            (pack_vector(q_vec), max(limit * 3, 60)),
+                        ).fetchall()
+                        ranks: dict[str, int] = {}
+                        idx = 1
+                        for row in rows:
+                            mid = row["memory_id"]
+                            if float(row["distance"]) > 0.92:
+                                continue
+                            if mid in eligible_map and mid not in ranks:
+                                ranks[mid] = idx
+                                idx += 1
+                                if idx > limit:
+                                    break
+                        return ranks
+                    except Exception:
+                        pass
+
+        # Fallback: compute cosine similarity directly against stored MemoryEmbedding rows
+        with Session(self.db.engine) as sess:
+            emb_rows = sess.exec(
+                select(MemoryEmbedding).where(
+                    MemoryEmbedding.model_name == self.embedding_provider.model_name,
+                    MemoryEmbedding.vector_dim == len(q_vec),
+                    MemoryEmbedding.memory_id.in_(list(eligible_map.keys())),
+                )
+            ).all()
+        if not emb_rows:
+            return {}
+
+        q_arr = np.array(q_vec, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q_arr)) or 1.0
+        sims: list[tuple[str, float]] = []
+        for row in emb_rows:
+            v_arr = np.array(unpack_vector(row.vector_blob), dtype=np.float32)
+            v_norm = float(np.linalg.norm(v_arr)) or 1.0
+            cos = float(np.dot(q_arr, v_arr) / (q_norm * v_norm))
+            if cos >= 0.08:
+                sims.append((row.memory_id, cos))
+
+        sims.sort(key=lambda item: item[1], reverse=True)
+        return {mid: idx + 1 for idx, (mid, _sim) in enumerate(sims[:limit])}
