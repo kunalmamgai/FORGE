@@ -237,3 +237,225 @@ class HybridRetriever:
         if log_search:
             self._record_log(query_stripped, mode, t0, hits)
         return hits
+    def _load_filtered_memories(self, filters: SearchFilters) -> list[Memory]:
+        with Session(self.db.engine) as sess:
+            stmt = select(Memory)
+            if filters.statuses:
+                stmt = stmt.where(Memory.status.in_(list(filters.statuses)))
+            if filters.visibilities:
+                stmt = stmt.where(Memory.visibility.in_(list(filters.visibilities)))
+            if filters.project:
+                stmt = stmt.where(Memory.project == filters.project)
+            if filters.memory_type:
+                stmt = stmt.where(Memory.type == filters.memory_type)
+            if filters.outcome:
+                stmt = stmt.where(Memory.outcome == filters.outcome)
+            if filters.since:
+                stmt = stmt.where(Memory.occurred_at >= _ensure_utc(filters.since))
+            if filters.until:
+                stmt = stmt.where(Memory.occurred_at <= _ensure_utc(filters.until))
+
+            rows = list(sess.exec(stmt).all())
+
+            if filters.tech:
+                tech_low = filters.tech.strip().lower()
+                linked_ids = set(
+                    sess.exec(
+                        select(MemoryEntity.memory_id)
+                        .join(Entity, Entity.id == MemoryEntity.entity_id)
+                        .where(
+                            MemoryEntity.status == EntityLinkStatus.CONFIRMED.value,
+                            Entity.canonical_name == tech_low,
+                        )
+                    ).all()
+                )
+                filtered: list[Memory] = []
+                for mem in rows:
+                    in_tags = any(t.lower() == tech_low for t in mem.tags)
+                    if mem.id in linked_ids or in_tags or tech_low in mem.normalized_text.lower():
+                        filtered.append(mem)
+                return filtered
+
+            return rows
+    def _fts_search(
+        self, query: str, eligible_map: dict[str, Memory], limit: int
+    ) -> dict[str, int]:
+        fts_expr = build_fts_query(query)
+        if not fts_expr:
+            return {}
+        ranks: dict[str, int] = {}
+        with self.db.raw_connection() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT memory_id,
+                           bm25(memories_fts, 3.0, 2.0, 2.0, 1.0, 2.0, 2.0, 1.5, 1.5) AS rank_score
+                    FROM memories_fts
+                    WHERE memories_fts MATCH ?
+                    ORDER BY rank_score
+                    LIMIT ?;
+                    """,
+                    (fts_expr, max(limit * 3, 60)),
+                ).fetchall()
+            except Exception:
+                return {}
+
+        rank_idx = 1
+        for row in rows:
+            mid = row["memory_id"]
+            if mid in eligible_map and mid not in ranks:
+                ranks[mid] = rank_idx
+                rank_idx += 1
+                if rank_idx > limit:
+                    break
+        return ranks
+    def _vector_search(
+        self, query: str, eligible_map: dict[str, Memory], limit: int
+    ) -> dict[str, int]:
+        try:
+            q_vec = self.embedding_provider.embed_query(query)
+        except Exception:
+            return {}
+        if not q_vec:
+            return {}
+
+        # Primary: sqlite-vec virtual table when dimension matches active index
+        active_dim = self.db.get_meta("active_vector_dim")
+        active_model = self.db.get_meta("active_embedding_model")
+        if (
+            self.db.vec_enabled
+            and active_dim is not None
+            and int(active_dim) == len(q_vec)
+            and (active_model is None or active_model == self.embedding_provider.model_name)
+        ):
+            with self.db.raw_connection() as conn:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec';"
+                ).fetchone()
+                if has_table:
+                    try:
+                        rows = conn.execute(
+                            """
+                            SELECT memory_id, distance
+                            FROM memories_vec
+                            WHERE embedding MATCH ?
+                              AND k = ?
+                            ORDER BY distance;
+                            """,
+                            (pack_vector(q_vec), max(limit * 3, 60)),
+                        ).fetchall()
+                        ranks: dict[str, int] = {}
+                        idx = 1
+                        for row in rows:
+                            mid = row["memory_id"]
+                            if mid in eligible_map and mid not in ranks:
+                                ranks[mid] = idx
+                                idx += 1
+                                if idx > limit:
+                                    break
+                        return ranks
+                    except Exception:
+                        pass
+
+        # Fallback: compute cosine similarity directly against stored MemoryEmbedding rows
+        with Session(self.db.engine) as sess:
+            emb_rows = sess.exec(
+                select(MemoryEmbedding).where(
+                    MemoryEmbedding.model_name == self.embedding_provider.model_name,
+                    MemoryEmbedding.vector_dim == len(q_vec),
+                    MemoryEmbedding.memory_id.in_(list(eligible_map.keys())),
+                )
+            ).all()
+        if not emb_rows:
+            return {}
+
+        q_arr = np.array(q_vec, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q_arr)) or 1.0
+        sims: list[tuple[str, float]] = []
+        for row in emb_rows:
+            v_arr = np.array(unpack_vector(row.vector_blob), dtype=np.float32)
+            v_norm = float(np.linalg.norm(v_arr)) or 1.0
+            cos = float(np.dot(q_arr, v_arr) / (q_norm * v_norm))
+            sims.append((row.memory_id, cos))
+
+        sims.sort(key=lambda item: item[1], reverse=True)
+        return {mid: idx + 1 for idx, (mid, _sim) in enumerate(sims[:limit])}
+    def _load_superseded_by_map(self, target_ids: list[str]) -> dict[str, list[str]]:
+        """Map superseded memory IDs -> active superseding memory IDs."""
+        if not target_ids:
+            return {}
+        with Session(self.db.engine) as sess:
+            rows = sess.exec(
+                select(MemoryLink.target_id, MemoryLink.source_id)
+                .join(Memory, Memory.id == MemoryLink.source_id)
+                .where(
+                    MemoryLink.link_type == MemoryLinkType.SUPERSEDES.value,
+                    MemoryLink.target_id.in_(target_ids),
+                    Memory.deleted_at.is_(None),
+                    Memory.status == MemoryStatus.APPROVED.value,
+                )
+            ).all()
+        mapping: dict[str, list[str]] = {}
+        for target_id, source_id in rows:
+            mapping.setdefault(target_id, []).append(source_id)
+        return mapping
+    def _hydrate_hits(
+        self,
+        items: list[tuple[Memory, float, ScoreBreakdown]],
+        *,
+        require_evidence: bool,
+    ) -> list[SearchHit]:
+        if not items:
+            return []
+        ids = [m.id for m, _, _ in items]
+        with Session(self.db.engine) as sess:
+            art_rows = sess.exec(
+                select(MemoryArtifact.memory_id, Artifact)
+                .join(Artifact, Artifact.id == MemoryArtifact.artifact_id)
+                .where(MemoryArtifact.memory_id.in_(ids))
+            ).all()
+            ent_rows = sess.exec(
+                select(MemoryEntity.memory_id, Entity, MemoryEntity)
+                .join(Entity, Entity.id == MemoryEntity.entity_id)
+                .where(
+                    MemoryEntity.memory_id.in_(ids),
+                    MemoryEntity.status == EntityLinkStatus.CONFIRMED.value,
+                )
+            ).all()
+
+        art_map: dict[str, list[Artifact]] = {}
+        for mid, art in art_rows:
+            art_map.setdefault(mid, []).append(art)
+
+        ent_map: dict[str, list[tuple[Entity, MemoryEntity]]] = {}
+        for mid, ent, link in ent_rows:
+            ent_map.setdefault(mid, []).append((ent, link))
+
+        hits: list[SearchHit] = []
+        for mem, score, bd in items:
+            arts = art_map.get(mem.id, [])
+            if require_evidence and not arts:
+                continue
+            hits.append(
+                SearchHit(
+                    memory=mem,
+                    artifacts=arts,
+                    entities=ent_map.get(mem.id, []),
+                    score=score,
+                    breakdown=bd,
+                )
+            )
+        return hits
+    def _record_log(self, query: str, mode: str, start_time: float, hits: list[SearchHit]) -> None:
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        has_ev = bool(hits and hits[0].artifacts)
+        with self.db.session() as sess:
+            sess.add(
+                SearchLog(
+                    query=query or "*",
+                    mode=mode,
+                    latency_ms=round(elapsed_ms, 3),
+                    result_count=len(hits),
+                    top_result_has_evidence=has_ev,
+                )
+            )
