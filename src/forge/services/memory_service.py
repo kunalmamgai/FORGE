@@ -176,3 +176,179 @@ class MemoryService:
         )
     def _get_or_create_entity(self, sess: Session, kind: str, name: str) -> Entity:
         return self.db.get_or_create_entity(sess, kind, name)
+    def add_memory(
+        self,
+        draft: ParsedMemoryDraft,
+        *,
+        status: str = MemoryStatus.APPROVED.value,
+        entity_status: str = EntityLinkStatus.CONFIRMED.value,
+        entity_source: str = "manual",
+        deduplicate: bool = True,
+    ) -> AddMemoryResult:
+        """Redact, normalize, persist, link artifacts/entities, and index a Memory."""
+        red_counts: dict[str, int] = {}
+
+        def _redact_field(value: str | None) -> str | None:
+            if value is None:
+                return None
+            res = self.redactor.redact(value)
+            for k, v in res.redacted_counts.items():
+                red_counts[k] = red_counts.get(k, 0) + v
+            return res.text
+
+        title = _redact_field(draft.title) or "Untitled memory"
+        raw_content = _redact_field(draft.raw_content) or title
+        summary = _redact_field(draft.summary)
+        what_happened = _redact_field(draft.what_happened)
+        fix = _redact_field(draft.fix)
+        lesson = _redact_field(draft.lesson)
+
+        normalized = normalize_memory_text(
+            title=title,
+            raw_content=raw_content,
+            project=draft.project,
+            summary=summary,
+            what_happened=what_happened,
+            fix=fix,
+            lesson=lesson,
+            tags=draft.tags,
+            technologies=draft.technologies,
+        )
+        c_hash = compute_content_hash(normalized, draft.project)
+
+        if deduplicate:
+            with Session(self.db.engine) as sess:
+                existing = sess.exec(
+                    select(Memory).where(
+                        Memory.content_hash == c_hash,
+                        Memory.status != MemoryStatus.ARCHIVED.value,
+                        Memory.deleted_at.is_(None),
+                    )
+                ).first()
+                if existing is not None:
+                    hydrated = self.get_memory(existing.id)
+                    assert hydrated is not None
+                    return AddMemoryResult(
+                        hydrated=hydrated,
+                        redacted_counts=red_counts,
+                        deduplicated=True,
+                    )
+
+        occurred_at = draft.occurred_at or datetime.now(UTC)
+        if occurred_at.tzinfo is None:
+            occurred_at = occurred_at.replace(tzinfo=UTC)
+
+        with self.db.session() as sess:
+            mem = Memory(
+                type=draft.memory_type,
+                title=title,
+                project=draft.project.strip() if draft.project else None,
+                raw_content=raw_content,
+                normalized_text=normalized,
+                summary=summary,
+                what_happened=what_happened,
+                fix=fix,
+                lesson=lesson,
+                outcome=draft.outcome,
+                difficulty=draft.difficulty,
+                occurred_at=occurred_at,
+                source_type=draft.source_type,
+                source_uri=draft.source_uri,
+                content_hash=c_hash,
+                confidence=draft.confidence,
+                importance=draft.importance,
+                status=status,
+                visibility=draft.visibility,
+            )
+            mem.set_tags(draft.tags)
+            sess.add(mem)
+            sess.flush()
+
+            self._sync_memory_relations(
+                sess,
+                mem=mem,
+                evidence=draft.evidence,
+                technologies=draft.technologies,
+                entity_status=entity_status,
+                entity_source=entity_source,
+                replace=False,
+            )
+            mem_id = mem.id
+
+        if status == MemoryStatus.APPROVED.value:
+            self.db.sync_memory_fts(mem_id)
+            self._embed_single_memory(mem_id, normalized, c_hash)
+        else:
+            self.db.delete_memory_fts(mem_id)
+            self.db.delete_vec_embedding(mem_id)
+
+        hydrated = self.get_memory(mem_id)
+        assert hydrated is not None
+        return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+    def _sync_memory_relations(
+        self,
+        sess: Session,
+        *,
+        mem: Memory,
+        evidence: list[EvidenceSpec],
+        technologies: list[str],
+        entity_status: str,
+        entity_source: str,
+        replace: bool,
+    ) -> None:
+        """Link artifacts and project/technology entities for a Memory."""
+        if replace:
+            for old_art in sess.exec(
+                select(MemoryArtifact).where(MemoryArtifact.memory_id == mem.id)
+            ).all():
+                sess.delete(old_art)
+            for old_ent in sess.exec(
+                select(MemoryEntity).where(MemoryEntity.memory_id == mem.id)
+            ).all():
+                sess.delete(old_ent)
+            sess.flush()
+
+        for spec in evidence:
+            art = self._get_or_create_artifact(sess, spec)
+            if sess.get(MemoryArtifact, (mem.id, art.id)) is None:
+                sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=art.id, role="evidence"))
+
+        if mem.project:
+            proj_ent = self._get_or_create_entity(sess, EntityKind.PROJECT.value, mem.project)
+            if (
+                sess.get(
+                    MemoryEntity,
+                    (mem.id, proj_ent.id, EntityRelation.CONTRIBUTED_TO.value),
+                )
+                is None
+            ):
+                sess.add(
+                    MemoryEntity(
+                        memory_id=mem.id,
+                        entity_id=proj_ent.id,
+                        relation=EntityRelation.CONTRIBUTED_TO.value,
+                        status=entity_status,
+                        source=entity_source,
+                    )
+                )
+
+        tech_relation = (
+            EntityRelation.FIXED.value
+            if mem.type == MemoryType.BUG.value
+            else EntityRelation.USED.value
+        )
+        for tech in technologies:
+            cleaned = tech.strip()
+            if not cleaned:
+                continue
+            t_ent = self._get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, cleaned)
+            if sess.get(MemoryEntity, (mem.id, t_ent.id, tech_relation)) is None:
+                sess.add(
+                    MemoryEntity(
+                        memory_id=mem.id,
+                        entity_id=t_ent.id,
+                        relation=tech_relation,
+                        status=entity_status,
+                        source=entity_source,
+                    )
+                )
