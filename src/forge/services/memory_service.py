@@ -285,6 +285,51 @@ class MemoryService:
         hydrated = self.get_memory(mem_id)
         assert hydrated is not None
         return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+    def _embed_single_memory(self, memory_id: str, normalized_text: str, text_hash: str) -> bool:
+        if not self.embedding_provider.is_available:
+            return False
+        try:
+            vectors = self.embedding_provider.embed_documents([normalized_text])
+            if not vectors or not vectors[0]:
+                return False
+            vec = vectors[0]
+        except Exception:
+            if self.config.embedding.fallback_to_fts_on_error:
+                return False
+            raise
+
+        self.db.save_embeddings_batch(
+            [(memory_id, text_hash, vec)],
+            model_name=self.embedding_provider.model_name,
+            embedding_version=self.config.embedding.version,
+            chunking_strategy=self.config.embedding.chunking_strategy,
+        )
+        return True
+    def ingest_git(
+        self,
+        repo_path: Path,
+        *,
+        project: str | None = None,
+        limit: int | None = None,
+        since: str | None = None,
+        include_all: bool = False,
+        visibility: str = Visibility.SHAREABLE.value,
+    ) -> GitIngestSummary:
+        """Ingest local git commits into Forge."""
+        return ingest_git_repo(
+            db=self.db,
+            redactor=self.redactor,
+            git_config=self.config.git,
+            embedding_provider=self.embedding_provider,
+            repo_path=repo_path,
+            project=project,
+            limit=limit,
+            since=since,
+            include_all=include_all,
+            visibility=visibility,
+            embedding_version=self.config.embedding.version,
+            chunking_strategy=self.config.embedding.chunking_strategy,
+        )
     def _sync_memory_relations(
         self,
         sess: Session,
