@@ -330,6 +330,149 @@ class MemoryService:
             embedding_version=self.config.embedding.version,
             chunking_strategy=self.config.embedding.chunking_strategy,
         )
+    def get_memory(
+        self,
+        memory_id: str,
+        *,
+        allowed_visibilities: tuple[str, ...] | None = None,
+        allowed_statuses: tuple[str, ...] | None = None,
+        include_proposed_entities: bool = True,
+        include_deleted: bool = False,
+    ) -> HydratedMemory | None:
+        """Retrieve a single Memory with its Artifacts, Entity links, and MemoryLinks."""
+        with Session(self.db.engine) as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None:
+                return None
+            if not include_deleted and mem.deleted_at is not None:
+                return None
+            if allowed_visibilities is not None and mem.visibility not in allowed_visibilities:
+                return None
+            if allowed_statuses is not None and mem.status not in allowed_statuses:
+                return None
+
+            arts = list(
+                sess.exec(
+                    select(Artifact)
+                    .join(MemoryArtifact, MemoryArtifact.artifact_id == Artifact.id)
+                    .where(MemoryArtifact.memory_id == memory_id)
+                ).all()
+            )
+            ent_stmt = (
+                select(Entity, MemoryEntity)
+                .join(MemoryEntity, MemoryEntity.entity_id == Entity.id)
+                .where(MemoryEntity.memory_id == memory_id)
+            )
+            if not include_proposed_entities:
+                ent_stmt = ent_stmt.where(MemoryEntity.status == EntityLinkStatus.CONFIRMED.value)
+            ents = list(sess.exec(ent_stmt).all())
+
+            raw_links = list(
+                sess.exec(
+                    select(MemoryLink).where(
+                        or_(
+                            MemoryLink.source_id == memory_id,
+                            MemoryLink.target_id == memory_id,
+                        )
+                    )
+                ).all()
+            )
+            peer_ids = {
+                lk.target_id if lk.source_id == memory_id else lk.source_id for lk in raw_links
+            }
+            active_peers: set[str] = set()
+            if peer_ids:
+                active_peers = set(
+                    sess.exec(
+                        select(Memory.id).where(
+                            Memory.id.in_(list(peer_ids)),
+                            Memory.deleted_at.is_(None),
+                            Memory.status == MemoryStatus.APPROVED.value,
+                        )
+                    ).all()
+                )
+            links = [
+                lk
+                for lk in raw_links
+                if (lk.target_id if lk.source_id == memory_id else lk.source_id) in active_peers
+            ]
+
+        return HydratedMemory(memory=mem, artifacts=arts, entities=ents, links=links)
+    def list_drafts(self) -> list[HydratedMemory]:
+        """Return all active memories in `draft` status or with proposed entity edges."""
+        with Session(self.db.engine) as sess:
+            draft_ids = set(
+                sess.exec(
+                    select(Memory.id).where(
+                        Memory.status == MemoryStatus.DRAFT.value,
+                        Memory.deleted_at.is_(None),
+                    )
+                ).all()
+            )
+            proposed_ids = set(
+                sess.exec(
+                    select(MemoryEntity.memory_id)
+                    .join(Memory, Memory.id == MemoryEntity.memory_id)
+                    .where(
+                        MemoryEntity.status == EntityLinkStatus.PROPOSED.value,
+                        Memory.deleted_at.is_(None),
+                        Memory.status != MemoryStatus.ARCHIVED.value,
+                    )
+                ).all()
+            )
+        results: list[HydratedMemory] = []
+        for mid in sorted(draft_ids | proposed_ids):
+            item = self.get_memory(mid)
+            if item is not None:
+                results.append(item)
+        return results
+    def confirm_draft(self, memory_id: str, *, confirm_entities: bool = True) -> HydratedMemory:
+        """Approve a draft memory and optionally confirm its proposed entity links."""
+        with self.db.session() as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None or mem.deleted_at is not None:
+                raise KeyError(f"Memory '{memory_id}' not found.")
+            mem.status = MemoryStatus.APPROVED.value
+            mem.updated_at = datetime.now(UTC)
+            sess.add(mem)
+            if confirm_entities:
+                links = sess.exec(
+                    select(MemoryEntity).where(
+                        MemoryEntity.memory_id == memory_id,
+                        MemoryEntity.status == EntityLinkStatus.PROPOSED.value,
+                    )
+                ).all()
+                for link in links:
+                    link.status = EntityLinkStatus.CONFIRMED.value
+                    sess.add(link)
+            norm = mem.normalized_text
+            c_hash = mem.content_hash
+
+        self.db.sync_memory_fts(memory_id)
+        self._embed_single_memory(memory_id, norm, c_hash)
+        hydrated = self.get_memory(memory_id)
+        assert hydrated is not None
+        return hydrated
+    def reject_draft(self, memory_id: str) -> None:
+        """Archive a draft memory and reject any proposed entity edges."""
+        with self.db.session() as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None or mem.deleted_at is not None:
+                raise KeyError(f"Memory '{memory_id}' not found.")
+            mem.status = MemoryStatus.ARCHIVED.value
+            mem.updated_at = datetime.now(UTC)
+            sess.add(mem)
+            links = sess.exec(
+                select(MemoryEntity).where(
+                    MemoryEntity.memory_id == memory_id,
+                    MemoryEntity.status == EntityLinkStatus.PROPOSED.value,
+                )
+            ).all()
+            for link in links:
+                link.status = EntityLinkStatus.REJECTED.value
+                sess.add(link)
+        self.db.delete_memory_fts(memory_id)
+        self.db.delete_vec_embedding(memory_id)
     def _sync_memory_relations(
         self,
         sess: Session,
