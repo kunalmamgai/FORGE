@@ -473,6 +473,45 @@ class MemoryService:
                 sess.add(link)
         self.db.delete_memory_fts(memory_id)
         self.db.delete_vec_embedding(memory_id)
+    def record_review(self, memory_id: str, recall_score: int) -> Review:
+        """Record a spaced-repetition review event using SM-2-style interval scaling."""
+        score = max(1, min(5, recall_score))
+        with self.db.session() as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None:
+                raise KeyError(f"Memory '{memory_id}' not found.")
+            prev = sess.exec(
+                select(Review)
+                .where(Review.memory_id == memory_id)
+                .order_by(Review.reviewed_at.desc())
+            ).first()
+            if score < 3:
+                next_interval = 1
+            elif prev is None:
+                next_interval = 3
+            else:
+                next_interval = max(2, int(round(prev.interval_days * (1.3 + 0.3 * (score - 3)))))
+            now = datetime.now(UTC)
+            review = Review(
+                memory_id=memory_id,
+                reviewed_at=now,
+                recall_score=score,
+                interval_days=next_interval,
+                next_review_at=now + timedelta(days=next_interval),
+            )
+            sess.add(review)
+            sess.flush()
+            return review
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        filters: SearchFilters | None = None,
+        mode: str = "hybrid",
+    ) -> list[SearchHit]:
+        """Run hybrid retrieval."""
+        return self.retriever.search(query, limit=limit, filters=filters, mode=mode)
     def _sync_memory_relations(
         self,
         sess: Session,
