@@ -512,6 +512,160 @@ class MemoryService:
     ) -> list[SearchHit]:
         """Run hybrid retrieval."""
         return self.retriever.search(query, limit=limit, filters=filters, mode=mode)
+    def get_project_timeline(
+        self,
+        project: str,
+        *,
+        visibilities: tuple[str, ...] = (
+            Visibility.SHAREABLE.value,
+            Visibility.PRIVATE.value,
+        ),
+        limit: int = 50,
+    ) -> list[HydratedMemory]:
+        """Return chronological engineering memories for a project."""
+        proj_low = project.strip().lower()
+        with Session(self.db.engine) as sess:
+            stmt = select(Memory).where(
+                Memory.status == MemoryStatus.APPROVED.value,
+                Memory.deleted_at.is_(None),
+                Memory.visibility.in_(list(visibilities)),
+            )
+            if since is not None:
+                stmt = stmt.where(
+                    Memory.occurred_at >= (since if since.tzinfo else since.replace(tzinfo=UTC))
+                )
+            if until is not None:
+                stmt = stmt.where(
+                    Memory.occurred_at <= (until if until.tzinfo else until.replace(tzinfo=UTC))
+                )
+            rows = sess.exec(stmt.order_by(Memory.occurred_at.asc())).all()
+            matching_ids = [
+                m.id for m in rows if m.project and m.project.strip().lower() == proj_low
+            ][:limit]
+
+        results: list[HydratedMemory] = []
+        for mid in matching_ids:
+            item = self.get_memory(mid, include_proposed_entities=False)
+            if item is not None:
+                results.append(item)
+        return results
+    def get_skill_profile(
+        self,
+        *,
+        skill: str | None = None,
+        weak_only: bool = False,
+        visibilities: tuple[str, ...] = (
+            Visibility.SHAREABLE.value,
+            Visibility.PRIVATE.value,
+        ),
+    ) -> list[SkillSummary]:
+        """Aggregate confirmed technology/skill/concept usage and failure patterns."""
+        target_kinds = {
+            EntityKind.TECHNOLOGY.value,
+            EntityKind.SKILL.value,
+            EntityKind.CONCEPT.value,
+        }
+        with Session(self.db.engine) as sess:
+            rows = sess.exec(
+                select(Entity, MemoryEntity, Memory)
+                .join(MemoryEntity, MemoryEntity.entity_id == Entity.id)
+                .join(Memory, Memory.id == MemoryEntity.memory_id)
+                .where(
+                    Entity.kind.in_(list(target_kinds)),
+                    MemoryEntity.status == EntityLinkStatus.CONFIRMED.value,
+                    Memory.status == MemoryStatus.APPROVED.value,
+                    Memory.deleted_at.is_(None),
+                    Memory.visibility.in_(list(visibilities)),
+                )
+            ).all()
+
+            art_rows = sess.exec(
+                select(MemoryArtifact.memory_id, Artifact).join(
+                    Artifact, Artifact.id == MemoryArtifact.artifact_id
+                )
+            ).all()
+
+        art_map: dict[str, list[Artifact]] = {}
+        for mid, art in art_rows:
+            art_map.setdefault(mid, []).append(art)
+
+        buckets: dict[str, dict] = {}
+        skill_low = skill.strip().lower() if skill else None
+
+        for ent, link, mem in rows:
+            if (
+                skill_low
+                and ent.canonical_name != skill_low
+                and skill_low not in ent.canonical_name
+            ):
+                continue
+            bucket = buckets.setdefault(
+                ent.id,
+                {
+                    "name": ent.name,
+                    "kind": ent.kind,
+                    "memory_ids": set(),
+                    "failure_ids": set(),
+                    "solved_ids": set(),
+                    "projects": set(),
+                    "last_used": None,
+                    "citations": [],
+                },
+            )
+            bucket["memory_ids"].add(mem.id)
+            if (
+                mem.type == MemoryType.BUG.value
+                or mem.outcome == Outcome.FAILED.value
+                or link.relation == EntityRelation.FAILED_AT.value
+            ):
+                bucket["failure_ids"].add(mem.id)
+            if mem.outcome in {Outcome.SOLVED.value, Outcome.LEARNED.value}:
+                bucket["solved_ids"].add(mem.id)
+            if mem.project:
+                bucket["projects"].add(mem.project)
+            occ = mem.occurred_at if mem.occurred_at.tzinfo else mem.occurred_at.replace(tzinfo=UTC)
+            if bucket["last_used"] is None or occ > bucket["last_used"]:
+                bucket["last_used"] = occ
+            for art in art_map.get(mem.id, []):
+                cite = _format_artifact_citation(art)
+                if cite not in bucket["citations"]:
+                    bucket["citations"].append(cite)
+
+        now = datetime.now(UTC)
+        summaries: list[SkillSummary] = []
+        for b in buckets.values():
+            total = len(b["memory_ids"])
+            fails = len(b["failure_ids"])
+            solved = len(b["solved_ids"])
+            last_used: datetime | None = b["last_used"]
+            age_days = ((now - last_used).total_seconds() / 86400.0) if last_used else 365.0
+            failure_ratio = fails / max(total, 1)
+            shallow_penalty = max(0.0, (3 - total) / 3.0)
+            staleness = min(age_days / 180.0, 1.0)
+            weakness = round(0.5 * failure_ratio + 0.3 * shallow_penalty + 0.2 * staleness, 3)
+
+            if weak_only and not (fails > 0 or total <= 2 or age_days > 90):
+                continue
+
+            summaries.append(
+                SkillSummary(
+                    name=b["name"],
+                    kind=b["kind"],
+                    memory_count=total,
+                    failure_count=fails,
+                    solved_count=solved,
+                    projects=sorted(b["projects"]),
+                    last_used_at=last_used,
+                    evidence_citations=b["citations"][:5],
+                    weakness_score=weakness,
+                )
+            )
+
+        if weak_only:
+            summaries.sort(key=lambda s: (s.weakness_score, s.failure_count), reverse=True)
+        else:
+            summaries.sort(key=lambda s: (s.memory_count, s.solved_count), reverse=True)
+        return summaries
     def _sync_memory_relations(
         self,
         sess: Session,
