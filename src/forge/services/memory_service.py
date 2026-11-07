@@ -832,6 +832,95 @@ class MemoryService:
         if checklist:
             lines.extend(["", "Previous fixes & actions:", *checklist])
         return "\n".join(lines)
+    def reindex_embeddings(self, *, force: bool = False) -> ReindexSummary:
+        """Rebuild FTS5 and re-embed approved memories using the current EmbeddingProvider."""
+        fts_count = self.db.rebuild_fts()
+        model_name = self.embedding_provider.model_name
+        emb_ver = self.config.embedding.version
+        chunk_strat = self.config.embedding.chunking_strategy
+
+        with Session(self.db.engine) as sess:
+            memories = list(
+                sess.exec(
+                    select(Memory).where(
+                        Memory.status == MemoryStatus.APPROVED.value,
+                        Memory.deleted_at.is_(None),
+                    )
+                ).all()
+            )
+            existing_embs = list(sess.exec(select(MemoryEmbedding)).all())
+
+            cached_map: dict[tuple[str, str], tuple[str, bytes]] = {}
+            for emb in existing_embs:
+                if (
+                    emb.model_name == model_name
+                    and emb.embedding_version == emb_ver
+                    and emb.chunking_strategy == chunk_strat
+                ):
+                    cached_map[(emb.memory_id, emb.text_hash)] = (emb.id, emb.vector_blob)
+
+            to_embed: list[tuple[str, str, str]] = []
+            reused: list[tuple[str, str, str | None, list[float]]] = []
+            for mem in memories:
+                cached = cached_map.get((mem.id, mem.content_hash))
+                if not force and cached is not None:
+                    emb_id, blob = cached
+                    reused.append((mem.id, emb_id, mem.embedding_id, unpack_vector(blob)))
+                else:
+                    to_embed.append((mem.id, mem.content_hash, mem.normalized_text))
+            total_count = len(memories)
+
+        if not self.embedding_provider.is_available:
+            return ReindexSummary(
+                model_name="none",
+                vector_dim=0,
+                total_memories=total_count,
+                reembedded_count=0,
+                skipped_cached=0,
+                fts_rebuilt=fts_count,
+            )
+
+        self.db.clear_active_embeddings()
+        dim = 0
+
+        if reused:
+            dim = len(reused[0][3])
+            with self.db.session() as sess:
+                for mid, emb_id, current_emb_id, _vec in reused:
+                    if current_emb_id != emb_id:
+                        db_mem = sess.get(Memory, mid)
+                        if db_mem is not None:
+                            db_mem.embedding_id = emb_id
+                            sess.add(db_mem)
+            self.db.upsert_vec_embeddings_batch([(mid, vec) for mid, _eid, _ceid, vec in reused])
+
+        if to_embed:
+            vectors = self.embedding_provider.embed_documents(
+                [norm for _mid, _th, norm in to_embed]
+            )
+            if vectors and len(vectors) == len(to_embed):
+                dim = len(vectors[0])
+                batch = [
+                    (mid, thash, vec)
+                    for (mid, thash, _norm), vec in zip(to_embed, vectors, strict=True)
+                ]
+                self.db.save_embeddings_batch(
+                    batch,
+                    model_name=model_name,
+                    embedding_version=emb_ver,
+                    chunking_strategy=chunk_strat,
+                )
+
+        self.db.set_meta("active_embedding_model", model_name)
+        self.db.set_meta("active_embedding_version", emb_ver)
+        return ReindexSummary(
+            model_name=model_name,
+            vector_dim=dim,
+            total_memories=total_count,
+            reembedded_count=len(to_embed),
+            skipped_cached=len(reused),
+            fts_rebuilt=fts_count,
+        )
     def _sync_memory_relations(
         self,
         sess: Session,
