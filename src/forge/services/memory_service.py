@@ -666,6 +666,32 @@ class MemoryService:
         else:
             summaries.sort(key=lambda s: (s.memory_count, s.solved_count), reverse=True)
         return summaries
+    def find_related_failures(
+        self,
+        topic: str,
+        *,
+        limit: int = 8,
+        visibilities: tuple[str, ...] = (
+            Visibility.SHAREABLE.value,
+            Visibility.PRIVATE.value,
+        ),
+    ) -> list[SearchHit]:
+        """Retrieve past bugs, failed approaches, and lessons relevant to a topic."""
+        candidates = self.retriever.search(
+            topic,
+            limit=max(limit * 3, 20),
+            filters=SearchFilters(visibilities=visibilities),
+            mode="hybrid",
+        )
+        failures = [
+            hit
+            for hit in candidates
+            if hit.memory.type == MemoryType.BUG.value
+            or hit.memory.outcome in {Outcome.FAILED.value, Outcome.ABANDONED.value}
+            or bool(hit.memory.lesson)
+            or bool(hit.memory.fix)
+        ]
+        return failures[:limit] if failures else candidates[:limit]
     def _sync_memory_relations(
         self,
         sess: Session,
