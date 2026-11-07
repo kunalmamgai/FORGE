@@ -921,6 +921,54 @@ class MemoryService:
             skipped_cached=len(reused),
             fts_rebuilt=fts_count,
         )
+    def get_stats(self) -> ForgeStats:
+        """Compute local-only usage, coverage, and search latency statistics."""
+        with Session(self.db.engine) as sess:
+            memories = list(sess.exec(select(Memory).where(Memory.deleted_at.is_(None))).all())
+            artifacts = list(sess.exec(select(Artifact)).all())
+            entities = list(sess.exec(select(Entity)).all())
+            linked_mem_ids = set(sess.exec(select(MemoryArtifact.memory_id)).all())
+            logs = list(sess.exec(select(SearchLog)).all())
+
+        approved = [m for m in memories if m.status == MemoryStatus.APPROVED.value]
+        drafts = [m for m in memories if m.status == MemoryStatus.DRAFT.value]
+        with_ev = sum(1 for m in approved if m.id in linked_mem_ids)
+        coverage = round((with_ev / len(approved)) * 100.0, 1) if approved else 0.0
+        projects = {m.project.lower() for m in approved if m.project}
+        skills = {
+            e.id
+            for e in entities
+            if e.kind
+            in {EntityKind.TECHNOLOGY.value, EntityKind.SKILL.value, EntityKind.CONCEPT.value}
+        }
+        active_days = {m.created_at.date() for m in memories} | {
+            log.created_at.date() for log in logs
+        }
+        latencies = [log.latency_ms for log in logs]
+        p50 = float(np.percentile(latencies, 50)) if latencies else 0.0
+        p95 = float(np.percentile(latencies, 95)) if latencies else 0.0
+        active_model = (
+            self.db.get_meta("active_embedding_model") or self.embedding_provider.model_name
+        )
+        vec_count = self.db.count_embeddings(active_model if active_model != "none" else None)
+
+        return ForgeStats(
+            total_memories=len(memories),
+            approved_memories=len(approved),
+            draft_memories=len(drafts),
+            total_artifacts=len(artifacts),
+            total_entities=len(entities),
+            memories_with_evidence=with_ev,
+            evidence_coverage_pct=coverage,
+            projects_count=len(projects),
+            skills_count=len(skills),
+            active_embedding_model=active_model,
+            indexed_vectors=vec_count,
+            search_count=len(logs),
+            p50_latency_ms=round(p50, 3),
+            p95_latency_ms=round(p95, 3),
+            active_days=len(active_days),
+        )
     def _sync_memory_relations(
         self,
         sess: Session,
