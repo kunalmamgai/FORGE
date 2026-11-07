@@ -692,6 +692,146 @@ class MemoryService:
             or bool(hit.memory.fix)
         ]
         return failures[:limit] if failures else candidates[:limit]
+    def ask(
+        self,
+        question: str,
+        *,
+        limit: int = 6,
+        project: str | None = None,
+        include_private: bool = True,
+    ) -> AskResponse:
+        """Answer a question grounded strictly in retrieved memories and cited artifacts."""
+        if self.llm_provider.is_cloud:
+            if not self.config.llm.allow_cloud_llm:
+                raise PermissionError(
+                    "Cloud LLM calls require explicit opt-in (`llm.allow_cloud_llm = true`)."
+                )
+            allowed_vis: tuple[str, ...] = (Visibility.SHAREABLE.value,)
+        elif include_private:
+            allowed_vis = (Visibility.SHAREABLE.value, Visibility.PRIVATE.value)
+        else:
+            allowed_vis = (Visibility.SHAREABLE.value,)
+
+        hits = self.retriever.search(
+            question,
+            limit=limit,
+            filters=SearchFilters(
+                project=project,
+                visibilities=allowed_vis,
+            ),
+            mode="hybrid",
+        )
+
+        citations: list[dict] = []
+        for hit in hits:
+            ev = [_format_artifact_citation(a) for a in hit.artifacts]
+            if not ev and hit.memory.source_uri:
+                ev = [hit.memory.source_uri]
+            citations.append(
+                {
+                    "memory_id": hit.memory.id,
+                    "title": hit.memory.title,
+                    "type": hit.memory.type,
+                    "project": hit.memory.project,
+                    "occurred_at": hit.memory.occurred_at.date().isoformat(),
+                    "evidence": ev,
+                }
+            )
+
+        with_evidence = sum(1 for c in citations if c["evidence"])
+        coverage = round((with_evidence / len(citations)) * 100.0, 1) if citations else 0.0
+
+        if not hits:
+            return AskResponse(
+                question=question,
+                answer="No matching memories found in Forge for this query.",
+                mode="no-llm"
+                if not self.llm_provider.is_available
+                else f"{self.llm_provider.provider_name}:{self.llm_provider.model_name}",
+                citations=[],
+                hits=[],
+                evidence_coverage_pct=0.0,
+            )
+
+        if not self.llm_provider.is_available:
+            answer = self._synthesize_no_llm(question, hits, citations)
+            return AskResponse(
+                question=question,
+                answer=answer,
+                mode="no-llm",
+                citations=citations,
+                hits=hits,
+                evidence_coverage_pct=coverage,
+            )
+
+        context_blocks: list[str] = []
+        for idx, (hit, cite) in enumerate(zip(hits, citations, strict=True), start=1):
+            mem = hit.memory
+            ev_str = ", ".join(cite["evidence"]) if cite["evidence"] else "no external artifact"
+            block = (
+                f"[{idx}] id={mem.id} | {mem.type} | {mem.title} | "
+                f"project={mem.project or '-'} | date={cite['occurred_at']} | evidence={ev_str}\n"
+            )
+            if cite.get("superseded_by"):
+                block += f"SUPERSEDED_BY: {', '.join(cite['superseded_by'])}\n"
+            block += f"What happened/Notes: {mem.what_happened or mem.raw_content}\n"
+            if mem.fix:
+                block += f"Fix: {mem.fix}\n"
+            if mem.lesson:
+                block += f"Lesson: {mem.lesson}\n"
+            context_blocks.append(block)
+
+        system_prompt = (
+            "You are Forge, a strict evidence-grounded engineering memory assistant. "
+            "Answer ONLY using the provided engineering memories. Never invent commits, projects, "
+            "or facts. Cite memory IDs and artifact references inline "
+            "like [id:abc123 | commit:3f8a2c1]."
+        )
+        user_prompt = f"Question: {question}\n\nRetrieved memories:\n\n" + "\n---\n".join(
+            context_blocks
+        )
+        generated = self.llm_provider.generate(system_prompt, user_prompt)
+        return AskResponse(
+            question=question,
+            answer=generated,
+            mode=f"{self.llm_provider.provider_name}:{self.llm_provider.model_name}",
+            citations=citations,
+            hits=hits,
+            evidence_coverage_pct=coverage,
+        )
+    @staticmethod
+    def _synthesize_no_llm(question: str, hits: list[SearchHit], citations: list[dict]) -> str:
+        lines = [
+            f'Deterministic evidence summary for: "{question}" (no-LLM mode)',
+            "",
+            "Relevant memories:",
+        ]
+        lessons: list[str] = []
+        checklist: list[str] = []
+
+        for idx, (hit, cite) in enumerate(zip(hits, citations, strict=True), start=1):
+            mem = hit.memory
+            ev = ", ".join(cite["evidence"]) if cite["evidence"] else "no linked artifact"
+            proj = mem.project or "general"
+            sup_tag = (
+                f" [SUPERSEDED BY {', '.join(cite['superseded_by'])}]"
+                if cite.get("superseded_by")
+                else ""
+            )
+            lines.append(
+                f"{idx}. [{mem.type}] {mem.title} — {proj} ({cite['occurred_at']}) "
+                f"[id:{mem.id} | evidence: {ev}]{sup_tag}"
+            )
+            if mem.lesson:
+                lessons.append(f"- {mem.lesson} (from {mem.id}: {ev})")
+            if mem.fix:
+                checklist.append(f"- {mem.fix} (from {mem.id})")
+
+        if lessons:
+            lines.extend(["", "Key lessons recorded:", *lessons])
+        if checklist:
+            lines.extend(["", "Previous fixes & actions:", *checklist])
+        return "\n".join(lines)
     def _sync_memory_relations(
         self,
         sess: Session,
