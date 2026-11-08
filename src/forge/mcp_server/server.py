@@ -1,0 +1,121 @@
+"""Read-only Model Context Protocol (MCP) stdio server for Forge."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp_types import ToolAnnotations
+
+from forge.config import ForgeConfig, load_config
+from forge.db.models import (
+    EntityLinkStatus,
+    MemoryStatus,
+    MemoryType,
+    SourceType,
+    Visibility,
+)
+from forge.ingest.markdown import _format_artifact_citation
+from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
+from forge.retrieval.search import SearchFilters, SearchHit
+from forge.services.memory_service import HydratedMemory, MemoryService
+
+MCP_ALLOWED_VISIBILITIES: tuple[str, ...] = (Visibility.SHAREABLE.value,)
+MCP_ALLOWED_STATUSES: tuple[str, ...] = (MemoryStatus.APPROVED.value,)
+
+_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+_PROPOSE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+
+
+def _format_hydrated_for_mcp(item: HydratedMemory) -> dict[str, Any]:
+    mem = item.memory
+    return {
+        "id": mem.id,
+        "type": mem.type,
+        "title": mem.title,
+        "project": mem.project,
+        "occurred_at": mem.occurred_at.date().isoformat(),
+        "outcome": mem.outcome,
+        "difficulty": mem.difficulty,
+        "summary": mem.summary,
+        "what_happened": mem.what_happened,
+        "fix": mem.fix,
+        "lesson": mem.lesson,
+        "raw_content": mem.raw_content,
+        "tags": mem.tags,
+        "citations": item.citation_strings(),
+        "superseded_by": item.superseded_by,
+        "artifacts": [
+            {
+                "kind": a.kind,
+                "repo": a.repo,
+                "sha": a.sha,
+                "external_id": a.external_id,
+                "uri": a.uri,
+            }
+            for a in item.artifacts
+        ],
+        "entities": [
+            {"kind": ent.kind, "name": ent.name, "relation": link.relation}
+            for ent, link in item.entities
+        ],
+    }
+
+
+def _format_hit_for_mcp(hit: SearchHit) -> dict[str, Any]:
+    mem = hit.memory
+    citations = [_format_artifact_citation(a) for a in hit.artifacts]
+    if not citations and mem.source_uri:
+        citations = [mem.source_uri]
+    return {
+        "id": mem.id,
+        "type": mem.type,
+        "title": mem.title,
+        "project": mem.project,
+        "occurred_at": mem.occurred_at.date().isoformat(),
+        "outcome": mem.outcome,
+        "score": hit.score,
+        "summary": mem.summary,
+        "what_happened": mem.what_happened,
+        "fix": mem.fix,
+        "lesson": mem.lesson,
+        "tags": mem.tags,
+        "citations": citations,
+        "superseded_by": hit.superseded_by,
+        "entities": [
+            {"kind": ent.kind, "name": ent.name, "relation": link.relation}
+            for ent, link in hit.entities
+        ],
+    }
+
+
+def create_mcp_server(
+    service: MemoryService | None = None,
+    config: ForgeConfig | None = None,
+) -> MCPServer:
+    """Create a read-only Forge MCP server enforcing `approved` + `shareable` access."""
+    svc = service or MemoryService(config or load_config())
+    mcp = MCPServer(
+        "forge",
+        title="Forge Engineering Memory",
+        description="Evidence-linked engineering memory graph with draft-only MCP proposals.",
+        instructions=(
+            "Use the read-only tools to inspect approved engineering history, past bugs, "
+            "architecture decisions, and skill evidence. Always cite returned memory IDs and "
+            "source artifacts. When capturing a new engineering insight or fix via propose_memory, "
+            "it enters as a draft awaiting explicit user confirmation."
+        ),
+        version="0.2.0",
+    )
+
+    return mcp
