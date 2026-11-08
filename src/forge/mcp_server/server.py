@@ -115,7 +115,7 @@ def create_mcp_server(
             "source artifacts. When capturing a new engineering insight or fix via propose_memory, "
             "it enters as a draft awaiting explicit user confirmation."
         ),
-        version="0.2.0",
+        version="0.1.0",
     )
 
     @mcp.tool(name="search_memories", annotations=_READ_ONLY_ANNOTATIONS)
