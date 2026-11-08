@@ -118,4 +118,48 @@ def create_mcp_server(
         version="0.2.0",
     )
 
+    @mcp.tool(name="search_memories", annotations=_READ_ONLY_ANNOTATIONS)
+    def search_memories(
+        query: str,
+        project: str | None = None,
+        memory_type: str | None = None,
+        tech: str | None = None,
+        outcome: str | None = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Search approved, shareable engineering memories via hybrid retrieval."""
+        clamped_limit = max(1, min(limit, 25))
+        filters = SearchFilters(
+            project=project,
+            memory_type=memory_type,
+            tech=tech,
+            outcome=outcome,
+            statuses=MCP_ALLOWED_STATUSES,
+            visibilities=MCP_ALLOWED_VISIBILITIES,
+        )
+        hits = svc.search(query, limit=clamped_limit, filters=filters, mode="hybrid")
+        return {
+            "query": query,
+            "count": len(hits),
+            "memories": [_format_hit_for_mcp(h) for h in hits],
+        }
+
+    @mcp.tool(name="get_memory", annotations=_READ_ONLY_ANNOTATIONS)
+    def get_memory(memory_id: str) -> dict[str, Any]:
+        """Fetch full details, reflection, and source artifacts for one shareable memory ID."""
+        item = svc.get_memory(
+            memory_id,
+            allowed_visibilities=MCP_ALLOWED_VISIBILITIES,
+            allowed_statuses=MCP_ALLOWED_STATUSES,
+            include_proposed_entities=False,
+        )
+        if item is None:
+            return {
+                "found": False,
+                "error": (
+                    f"Memory '{memory_id}' not found or restricted by visibility/status policy."
+                ),
+            }
+        return {"found": True, "memory": _format_hydrated_for_mcp(item)}
+
     return mcp
