@@ -162,4 +162,60 @@ def create_mcp_server(
             }
         return {"found": True, "memory": _format_hydrated_for_mcp(item)}
 
+    @mcp.tool(name="get_project_timeline", annotations=_READ_ONLY_ANNOTATIONS)
+    def get_project_timeline(project: str, limit: int = 25) -> dict[str, Any]:
+        """Retrieve chronological build, bug, and decision memories for a project."""
+        clamped_limit = max(1, min(limit, 100))
+        items = svc.get_project_timeline(
+            project,
+            visibilities=MCP_ALLOWED_VISIBILITIES,
+            limit=clamped_limit,
+        )
+        return {
+            "project": project,
+            "count": len(items),
+            "timeline": [_format_hydrated_for_mcp(item) for item in items],
+        }
+
+    @mcp.tool(name="get_skill_profile", annotations=_READ_ONLY_ANNOTATIONS)
+    def get_skill_profile(skill: str | None = None, weak_only: bool = False) -> dict[str, Any]:
+        """Inspect verified technology/skill usage, failure counts, and supporting evidence."""
+        items = svc.get_skill_profile(
+            skill=skill,
+            weak_only=weak_only,
+            visibilities=MCP_ALLOWED_VISIBILITIES,
+        )
+        return {
+            "count": len(items),
+            "skills": [
+                {
+                    "name": s.name,
+                    "kind": s.kind,
+                    "memory_count": s.memory_count,
+                    "failure_count": s.failure_count,
+                    "solved_count": s.solved_count,
+                    "projects": s.projects,
+                    "last_used_at": s.last_used_at.date().isoformat() if s.last_used_at else None,
+                    "weakness_score": s.weakness_score,
+                    "evidence_citations": s.evidence_citations,
+                }
+                for s in items
+            ],
+        }
+
+    @mcp.tool(name="find_related_failures", annotations=_READ_ONLY_ANNOTATIONS)
+    def find_related_failures(topic: str, limit: int = 8) -> dict[str, Any]:
+        """Find past bugs, failed approaches, and lessons learned related to a topic."""
+        clamped_limit = max(1, min(limit, 25))
+        hits = svc.find_related_failures(
+            topic,
+            limit=clamped_limit,
+            visibilities=MCP_ALLOWED_VISIBILITIES,
+        )
+        return {
+            "topic": topic,
+            "count": len(hits),
+            "failures": [_format_hit_for_mcp(h) for h in hits],
+        }
+
     return mcp
