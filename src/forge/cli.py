@@ -214,7 +214,7 @@ def add(
         template = render_editor_template(memory_type=memory_type, project=project)
         edited = click.edit(template, extension=".md")
         if edited is None or edited.strip() == template.strip():
-            console.print("[yellow]Aborted:[/yellow] no changes made in editor.")
+            console.print("[yellow]Aborted:[/yellow] editor left unchanged.")
             raise typer.Exit(code=0)
         draft = parse_markdown_memory(edited)
         if private or sensitive:
@@ -609,6 +609,82 @@ def export_cmd(
         console.print(f"[green]Exported {count} memories to[/green] {out}")
     else:
         typer.echo(text)
+
+
+@app.command()
+def stats() -> None:
+    """Display local memory, evidence coverage, and search latency metrics."""
+    svc = _state.get_service()
+    s = svc.get_stats()
+    table = Table(title="Forge Metrics")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", justify="right")
+    for label, val in [
+        ("Total memories", s.total_memories),
+        ("Approved memories", s.approved_memories),
+        ("Pending drafts", s.draft_memories),
+        ("Source artifacts", s.total_artifacts),
+        ("Graph entities", s.total_entities),
+        ("Memories with >=1 artifact", f"{s.memories_with_evidence} ({s.evidence_coverage_pct}%)"),
+        ("Projects covered", s.projects_count),
+        ("Skills/techs mapped", s.skills_count),
+        ("Active embedding model", s.active_embedding_model),
+        ("Indexed vectors", s.indexed_vectors),
+        ("Logged searches", s.search_count),
+        ("Search latency p50 / p95 (ms)", f"{s.p50_latency_ms} / {s.p95_latency_ms}"),
+        ("Active usage days", s.active_days),
+    ]:
+        table.add_row(label, str(val))
+    console.print(table)
+
+
+@app.command(name="eval")
+def eval_cmd(
+    dataset: Path = typer.Argument(..., help="Path to JSON evaluation question set."),
+) -> None:
+    """Evaluate retrieval Hit@5, Hit@10, MRR, and latency on a personal test set."""
+    if not dataset.exists():
+        console.print(f"[red]Dataset not found:[/red] {dataset}")
+        raise typer.Exit(code=1)
+    svc = _state.get_service()
+    report = run_eval_file(svc.retriever, dataset)
+    console.print(
+        Panel.fit(
+            f"Cases: {report.total_cases}\n"
+            f"Hit@5:  {report.hit_at_5:.2%}\n"
+            f"Hit@10: {report.hit_at_10:.2%}\n"
+            f"MRR:    {report.mrr:.3f}\n"
+            f"Top-1 evidence rate: {report.evidence_rate:.2%}\n"
+            f"Latency p50 / p95:   {report.p50_latency_ms} / {report.p95_latency_ms} ms",
+            title="Forge Retrieval Eval",
+        )
+    )
+
+
+@app.command()
+def serve(
+    host: str | None = typer.Option(None, "--host", help="Loopback bind host (default 127.0.0.1)."),
+    port: int | None = typer.Option(None, "--port", help="HTTP port (default 8765)."),
+) -> None:
+    """Start the localhost-only FastAPI server."""
+    cfg = _state.get_config()
+    if host is not None:
+        cfg.server = cfg.server.model_validate({"host": host, "port": port or cfg.server.port})
+    elif port is not None:
+        cfg.server.port = port
+
+    from forge.api.app import create_app
+
+    fastapi_app = create_app(config=cfg)
+    uvicorn.run(fastapi_app, host=cfg.server.host, port=cfg.server.port)
+
+
+@app.command()
+def mcp() -> None:
+    """Run the Forge MCP server over stdio."""
+    cfg = _state.get_config()
+    server = create_mcp_server(config=cfg)
+    server.run(transport="stdio")
 
 
 def main() -> None:
