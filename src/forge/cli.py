@@ -519,6 +519,98 @@ def skills(
     console.print(table)
 
 
+@app.command()
+def drafts() -> None:
+    """List pending draft memories or proposed entity links awaiting review."""
+    svc = _state.get_service()
+    items = svc.list_drafts()
+    if not items:
+        console.print("[green]No pending drafts or proposed entities.[/green]")
+        return
+    for item in items:
+        m = item.memory
+        proposed = [e.name for e, link in item.entities if link.status == "proposed"]
+        console.print(
+            f"[cyan]{m.id}[/cyan] [{m.status}] {m.title} "
+            f"(proposed entities: {', '.join(proposed) or 'none'})"
+        )
+
+
+@app.command()
+def confirm(memory_id: str = typer.Argument(..., help="Draft memory ID to approve.")) -> None:
+    """Approve a draft memory and confirm its proposed entity links."""
+    svc = _state.get_service()
+    try:
+        item = svc.confirm_draft(memory_id)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Confirmed memory[/green] {item.memory.id}: {item.memory.title}")
+
+
+@app.command()
+def reject(memory_id: str = typer.Argument(..., help="Draft memory ID to archive/reject.")) -> None:
+    """Archive a draft memory and reject proposed links."""
+    svc = _state.get_service()
+    try:
+        svc.reject_draft(memory_id)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[yellow]Archived/rejected memory[/yellow] {memory_id}")
+
+
+@app.command()
+def reindex(
+    force: bool = typer.Option(
+        False, "--force", help="Force re-computing vectors even when cached."
+    ),
+) -> None:
+    """Rebuild FTS5 and re-embed memories for the active embedding model."""
+    svc = _state.get_service()
+    summary = svc.reindex_embeddings(force=force)
+    console.print(
+        f"[green]Reindex complete:[/green] model={summary.model_name} (dim={summary.vector_dim}), "
+        f"total={summary.total_memories}, newly_embedded={summary.reembedded_count}, "
+        f"cached_reused={summary.skipped_cached}, fts_rebuilt={summary.fts_rebuilt}"
+    )
+
+
+@app.command(name="export")
+def export_cmd(
+    fmt: str = typer.Option("markdown", "--format", "-f", help="markdown|json"),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Output file or directory."),
+    project: str | None = typer.Option(None, "--project", "-p"),
+    include_private: bool = typer.Option(False, "--include-private"),
+    include_sensitive: bool = typer.Option(False, "--include-sensitive"),
+    include_drafts: bool = typer.Option(False, "--include-drafts"),
+) -> None:
+    """Export memories and evidence graph to Markdown or JSON."""
+    svc = _state.get_service()
+    if fmt == "json":
+        text, count = export_memories_json(
+            svc.db,
+            output_path=out,
+            project=project,
+            include_private=include_private,
+            include_sensitive=include_sensitive,
+            include_drafts=include_drafts,
+        )
+    else:
+        text, count = export_memories_markdown(
+            svc.db,
+            output_path=out,
+            project=project,
+            include_private=include_private,
+            include_sensitive=include_sensitive,
+            include_drafts=include_drafts,
+        )
+    if out is not None:
+        console.print(f"[green]Exported {count} memories to[/green] {out}")
+    else:
+        typer.echo(text)
+
+
 def main() -> None:
     """CLI script entrypoint."""
     app()
