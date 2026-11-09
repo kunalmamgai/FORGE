@@ -259,6 +259,266 @@ def add(
         console.print(f"  [yellow]Redacted sensitive spans:[/yellow] {res.redacted_counts}")
 
 
+@app.command()
+def search(
+    query: str = typer.Argument(..., help="Search terms or semantic question."),
+    project: str | None = typer.Option(None, "--project", "-p"),
+    memory_type: str | None = typer.Option(None, "--type", "-t"),
+    tech: str | None = typer.Option(None, "--tech"),
+    outcome: str | None = typer.Option(None, "--outcome", "-o"),
+    since: str | None = typer.Option(
+        None, "--since", help="ISO date or relative duration (7d, 30d, 6m)."
+    ),
+    until: str | None = typer.Option(None, "--until", help="ISO date or relative duration."),
+    limit: int = typer.Option(10, "--limit", "-k", min=1, max=50),
+    mode: str = typer.Option("hybrid", "--mode", help="hybrid|fts|vector"),
+    explain: bool = typer.Option(
+        False, "--explain", help="Show FTS/vector/recency/superseded score breakdown."
+    ),
+    include_sensitive: bool = typer.Option(False, "--include-sensitive"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Search memories using hybrid FTS5 + vector + recency + importance ranking."""
+    svc = _state.get_service()
+    since_dt = _parse_cli_time(since)
+    until_dt = _parse_cli_time(until, end_of_day=True)
+    vis = (
+        (Visibility.SHAREABLE.value, Visibility.PRIVATE.value, Visibility.SENSITIVE.value)
+        if include_sensitive
+        else (Visibility.SHAREABLE.value, Visibility.PRIVATE.value)
+    )
+    filters = SearchFilters(
+        project=project,
+        memory_type=memory_type,
+        tech=tech,
+        outcome=outcome,
+        since=since_dt,
+        until=until_dt,
+        statuses=(MemoryStatus.APPROVED.value,),
+        visibilities=vis,
+    )
+    hits = svc.search(query, limit=limit, filters=filters, mode=mode)
+
+    if as_json:
+        out = [
+            {
+                "id": h.memory.id,
+                "title": h.memory.title,
+                "type": h.memory.type,
+                "project": h.memory.project,
+                "occurred_at": h.memory.occurred_at.isoformat(),
+                "score": h.score,
+                "superseded_by": h.superseded_by,
+                "breakdown": asdict(h.breakdown),
+                "citations": [_format_artifact_citation(a) for a in h.artifacts],
+            }
+            for h in hits
+        ]
+        typer.echo(json.dumps(out, indent=2))
+        return
+
+    if not hits:
+        console.print("[yellow]No matching memories found.[/yellow]")
+        return
+
+    table = Table(title=f"Forge Search: {query}")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Date", style="dim", no_wrap=True)
+    table.add_column("Type", style="magenta", no_wrap=True)
+    table.add_column("Project", style="green")
+    table.add_column("Title & Evidence")
+    table.add_column("Score", justify="right")
+
+    for hit in hits:
+        m = hit.memory
+        cites = ", ".join(_format_artifact_citation(a) for a in hit.artifacts) or "-"
+        desc = m.title
+        if hit.superseded_by:
+            desc += f" [yellow][SUPERSEDED by {', '.join(hit.superseded_by)}][/yellow]"
+        if m.lesson:
+            desc += f"\n[dim]Lesson: {m.lesson}[/dim]"
+        desc += f"\n[dim]Evidence: {cites}[/dim]"
+        if explain:
+            bd = hit.breakdown
+            sup_info = f" sup={bd.superseded_penalty}" if bd.superseded_by else ""
+            desc += (
+                f"\n[blue]fts={bd.fts_score}(#{bd.fts_rank}) vec={bd.vec_score}(#{bd.vec_rank}) "
+                f"rec={bd.recency_score} imp={bd.importance_score}{sup_info}[/blue]"
+            )
+        table.add_row(
+            m.id,
+            m.occurred_at.strftime("%Y-%m-%d"),
+            m.type,
+            m.project or "-",
+            desc,
+            f"{hit.score:.3f}",
+        )
+    console.print(table)
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(..., help="Question to answer grounded in your work history."),
+    project: str | None = typer.Option(None, "--project", "-p"),
+    since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
+    until: str | None = typer.Option(None, "--until", help="ISO date or relative duration."),
+    limit: int = typer.Option(6, "--limit", "-k", min=1, max=20),
+    no_private: bool = typer.Option(
+        False, "--no-private", help="Restrict query to shareable memories."
+    ),
+) -> None:
+    """Answer a question using retrieved memories and explicit artifact citations."""
+    svc = _state.get_service()
+    since_dt = _parse_cli_time(since)
+    until_dt = _parse_cli_time(until, end_of_day=True)
+    try:
+        resp = svc.ask(
+            question,
+            limit=limit,
+            project=project,
+            since=since_dt,
+            until=until_dt,
+            include_private=not no_private,
+        )
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        Panel(
+            resp.answer,
+            title=f"Forge Ask [{resp.mode}] | Evidence coverage: {resp.evidence_coverage_pct}%",
+        )
+    )
+
+
+@app.command()
+def show(memory_id: str = typer.Argument(..., help="Memory ID to inspect.")) -> None:
+    """Show full details, reflection, linked artifacts, entities, and links for a memory."""
+    svc = _state.get_service()
+    item = svc.get_memory(memory_id)
+    if item is None:
+        console.print(f"[red]Memory '{memory_id}' not found.[/red]")
+        raise typer.Exit(code=1)
+
+    m = item.memory
+    lines = [
+        f"[bold]{m.title}[/bold] ({m.id})",
+        (
+            f"Type: {m.type} | Project: {m.project or '-'} | "
+            f"Outcome: {m.outcome} | Difficulty: {m.difficulty or '-'}"
+        ),
+        f"Occurred: {m.occurred_at.isoformat()} | Status: {m.status} | Visibility: {m.visibility}",
+        f"Tags: {', '.join(m.tags) or '-'}",
+    ]
+    if item.superseded_by:
+        lines.append(f"[yellow]Superseded by: {', '.join(item.superseded_by)}[/yellow]")
+    lines.append("")
+    if m.what_happened:
+        lines.append(f"[bold]What happened:[/bold] {m.what_happened}")
+    if m.fix:
+        lines.append(f"[bold]Fix:[/bold] {m.fix}")
+    if m.lesson:
+        lines.append(f"[bold]Lesson:[/bold] {m.lesson}")
+    lines.extend(["", "[bold]Notes / Raw content:[/bold]", m.raw_content])
+    lines.extend(["", "[bold]Artifacts:[/bold]"])
+    if item.artifacts:
+        for art in item.artifacts:
+            lines.append(f"  - [{art.kind}] {_format_artifact_citation(art)}")
+    else:
+        lines.append("  - none")
+    lines.extend(["", "[bold]Entities:[/bold]"])
+    if item.entities:
+        for ent, link in item.entities:
+            lines.append(f"  - {ent.kind}: {ent.name} ({link.relation}, {link.status})")
+    else:
+        lines.append("  - none")
+    lines.extend(["", "[bold]Memory Links:[/bold]"])
+    if item.links:
+        for lk in item.links:
+            direction = f"-> {lk.target_id}" if lk.source_id == m.id else f"<- {lk.source_id}"
+            note_suffix = f" ({lk.note})" if lk.note else ""
+            lines.append(f"  - {lk.link_type} {direction}{note_suffix}")
+    else:
+        lines.append("  - none")
+
+    console.print(Panel("\n".join(lines), title=f"Memory {m.id}"))
+
+
+@app.command()
+def timeline(
+    project: str = typer.Argument(..., help="Project name."),
+    since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
+    until: str | None = typer.Option(None, "--until", help="ISO date or relative duration."),
+    limit: int = typer.Option(50, "--limit", min=1, max=200),
+) -> None:
+    """Show chronological build, failure, decision, and learning timeline for a project."""
+    svc = _state.get_service()
+    since_dt = _parse_cli_time(since)
+    until_dt = _parse_cli_time(until, end_of_day=True)
+    items = svc.get_project_timeline(project, since=since_dt, until=until_dt, limit=limit)
+    if not items:
+        console.print(f"[yellow]No approved memories found for project '{project}'.[/yellow]")
+        return
+
+    table = Table(title=f"Project Timeline: {project}")
+    table.add_column("Date", style="dim", no_wrap=True)
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Type", style="magenta", no_wrap=True)
+    table.add_column("Outcome", no_wrap=True)
+    table.add_column("Event & Evidence")
+
+    for item in items:
+        m = item.memory
+        cites = ", ".join(item.citation_strings()) or "-"
+        text = m.title
+        if item.superseded_by:
+            text += f" [yellow][SUPERSEDED by {', '.join(item.superseded_by)}][/yellow]"
+        if m.lesson:
+            text += f"\n[dim]Lesson: {m.lesson}[/dim]"
+        text += f"\n[dim]Evidence: {cites}[/dim]"
+        table.add_row(m.occurred_at.strftime("%Y-%m-%d"), m.id, m.type, m.outcome, text)
+    console.print(table)
+
+
+@app.command()
+def skills(
+    skill: str | None = typer.Option(
+        None, "--skill", "-s", help="Filter to a specific skill/technology."
+    ),
+    weak: bool = typer.Option(
+        False, "--weak", help="Surface weak areas / high-failure or stale skills."
+    ),
+) -> None:
+    """Show skill & technology usage profile derived from confirmed graph entities."""
+    svc = _state.get_service()
+    items = svc.get_skill_profile(skill=skill, weak_only=weak)
+    if not items:
+        console.print("[yellow]No matching confirmed skills found.[/yellow]")
+        return
+
+    table = Table(title="Forge Weak Areas" if weak else "Forge Skill Profile")
+    table.add_column("Skill", style="cyan")
+    table.add_column("Memories", justify="right")
+    table.add_column("Failures", justify="right", style="red")
+    table.add_column("Solved", justify="right", style="green")
+    table.add_column("Last Used", style="dim")
+    table.add_column("Weakness", justify="right")
+    table.add_column("Projects / Evidence")
+
+    for s in items:
+        table.add_row(
+            s.name,
+            str(s.memory_count),
+            str(s.failure_count),
+            str(s.solved_count),
+            s.last_used_at.strftime("%Y-%m-%d") if s.last_used_at else "-",
+            f"{s.weakness_score:.2f}",
+            f"{', '.join(s.projects) or '-'}\n[dim]{', '.join(s.evidence_citations[:3])}[/dim]",
+        )
+    console.print(table)
+
+
 def main() -> None:
     """CLI script entrypoint."""
     app()
