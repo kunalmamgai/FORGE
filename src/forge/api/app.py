@@ -182,5 +182,21 @@ def create_app(
     def stats() -> dict[str, Any]:
         return asdict(svc.get_stats())
 
+    @app.post("/memories")
+    def create_memory(req: MemoryPayloadRequest) -> dict[str, Any]:
+        res = svc.add_memory(_to_draft(req))
+        return {
+            "deduplicated": res.deduplicated,
+            "redacted_counts": res.redacted_counts,
+            "memory": _serialize_hydrated(res.hydrated),
+        }
+
+    @app.get("/memories/{memory_id}")
+    def get_memory(memory_id: str) -> dict[str, Any]:
+        item = svc.get_memory(memory_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found")
+        return _serialize_hydrated(item)
+
 
     return app
