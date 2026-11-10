@@ -1,0 +1,153 @@
+"""Localhost-only FastAPI REST server and local web dashboard for Forge."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from pydantic import BaseModel, Field
+from sqlmodel import Session, select
+
+from forge.config import ForgeConfig, load_config
+from forge.db.models import Memory, MemoryStatus, MemoryType, Outcome, SourceType, Visibility
+from forge.ingest.markdown import export_memories_json, export_memories_markdown
+from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
+from forge.retrieval.search import SearchFilters, parse_time_filter
+from forge.services.memory_service import HydratedMemory, MemoryService
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class MemoryPayloadRequest(BaseModel):
+    """Payload to create or update a memory via the local REST API."""
+
+    title: str
+    raw_content: str
+    type: str = MemoryType.LEARNING.value
+    project: str | None = None
+    summary: str | None = None
+    what_happened: str | None = None
+    fix: str | None = None
+    lesson: str | None = None
+    outcome: str = Outcome.UNKNOWN.value
+    difficulty: int | None = Field(default=None, ge=1, le=5)
+    occurred_at: datetime | None = None
+    visibility: str = Visibility.SHAREABLE.value
+    tags: list[str] = Field(default_factory=list)
+    technologies: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+
+
+class AskRequest(BaseModel):
+    """Payload for `/ask`."""
+
+    question: str
+    project: str | None = None
+    since: str | None = None
+    until: str | None = None
+    limit: int = Field(default=6, ge=1, le=30)
+
+
+class LinkRequest(BaseModel):
+    """Payload to create or remove a MemoryLink."""
+
+    source_id: str
+    target_id: str
+    link_type: str = "relates_to"
+    note: str | None = None
+
+
+def _parse_optional_time(value: str | None, *, end_of_day: bool = False) -> datetime | None:
+    try:
+        return parse_time_filter(value, end_of_day=end_of_day)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _serialize_hydrated(
+    item: HydratedMemory,
+    *,
+    superseded_by_override: list[str] | None = None,
+) -> dict[str, Any]:
+    mem = item.memory
+    sup_by = superseded_by_override if superseded_by_override is not None else item.superseded_by
+    return {
+        "id": mem.id,
+        "type": mem.type,
+        "title": mem.title,
+        "project": mem.project,
+        "summary": mem.summary,
+        "what_happened": mem.what_happened,
+        "fix": mem.fix,
+        "lesson": mem.lesson,
+        "raw_content": mem.raw_content,
+        "outcome": mem.outcome,
+        "difficulty": mem.difficulty,
+        "occurred_at": mem.occurred_at.isoformat(),
+        "created_at": mem.created_at.isoformat(),
+        "updated_at": mem.updated_at.isoformat(),
+        "source_type": mem.source_type,
+        "source_uri": mem.source_uri,
+        "status": mem.status,
+        "visibility": mem.visibility,
+        "tags": mem.tags,
+        "citations": item.citation_strings(),
+        "superseded_by": sup_by,
+        "links": [
+            {
+                "source_id": lk.source_id,
+                "target_id": lk.target_id,
+                "link_type": lk.link_type,
+                "note": lk.note,
+            }
+            for lk in item.links
+        ],
+        "artifacts": [
+            {
+                "id": a.id,
+                "kind": a.kind,
+                "repo": a.repo,
+                "sha": a.sha,
+                "external_id": a.external_id,
+                "uri": a.uri,
+                "author": a.author,
+            }
+            for a in item.artifacts
+        ],
+        "entities": [
+            {
+                "id": ent.id,
+                "kind": ent.kind,
+                "name": ent.name,
+                "relation": link.relation,
+                "status": link.status,
+            }
+            for ent, link in item.entities
+        ],
+    }
+
+
+def _to_draft(req: MemoryPayloadRequest) -> ParsedMemoryDraft:
+    evidence_specs = [parse_evidence_spec(ev, default_project=req.project) for ev in req.evidence]
+    return ParsedMemoryDraft(
+        title=req.title,
+        raw_content=req.raw_content,
+        memory_type=req.type,
+        project=req.project,
+        summary=req.summary,
+        what_happened=req.what_happened,
+        fix=req.fix,
+        lesson=req.lesson,
+        outcome=req.outcome,
+        difficulty=req.difficulty,
+        occurred_at=req.occurred_at,
+        source_type=SourceType.CLI.value,
+        visibility=req.visibility,
+        tags=req.tags,
+        technologies=req.technologies,
+        evidence=evidence_specs,
+    )
