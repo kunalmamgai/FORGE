@@ -151,3 +151,36 @@ def _to_draft(req: MemoryPayloadRequest) -> ParsedMemoryDraft:
         technologies=req.technologies,
         evidence=evidence_specs,
     )
+
+
+def create_app(
+    service: MemoryService | None = None,
+    config: ForgeConfig | None = None,
+) -> FastAPI:
+    """Build the Forge FastAPI application bound to localhost (no wildcard CORS)."""
+    svc = service or MemoryService(config or load_config())
+    app = FastAPI(
+        title="Forge Engineering Memory API",
+        version="0.1.0",
+        description="Local-first, evidence-linked personal engineering memory graph.",
+    )
+    app.state.service = svc
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": "0.2.0",
+            "db_path": str(svc.db.db_path),
+            "vec_enabled": svc.db.vec_enabled,
+            "embedding_provider": svc.embedding_provider.provider_name,
+            "embedding_model": svc.embedding_provider.model_name,
+            "llm_provider": svc.llm_provider.provider_name,
+        }
+
+    @app.get("/stats")
+    def stats() -> dict[str, Any]:
+        return asdict(svc.get_stats())
+
+
+    return app
