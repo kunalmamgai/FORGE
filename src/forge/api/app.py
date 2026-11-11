@@ -261,5 +261,41 @@ def create_app(
             "citations": resp.citations,
         }
 
+    @app.get("/timeline/{project}")
+    def timeline(
+        project: str,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        items = svc.get_project_timeline(project, limit=limit)
+        return {
+            "project": project,
+            "count": len(items),
+            "events": [_serialize_hydrated(item) for item in items],
+        }
+
+    @app.get("/skills")
+    def skills(
+        skill: str | None = Query(default=None),
+        weak_only: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        items = svc.get_skill_profile(skill=skill, weak_only=weak_only)
+        return {
+            "count": len(items),
+            "skills": [
+                {
+                    "name": s.name,
+                    "kind": s.kind,
+                    "memory_count": s.memory_count,
+                    "failure_count": s.failure_count,
+                    "solved_count": s.solved_count,
+                    "projects": s.projects,
+                    "last_used_at": s.last_used_at.isoformat() if s.last_used_at else None,
+                    "evidence_citations": s.evidence_citations,
+                    "weakness_score": s.weakness_score,
+                }
+                for s in items
+            ],
+        }
+
 
     return app
