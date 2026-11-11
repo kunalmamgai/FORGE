@@ -198,5 +198,68 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found")
         return _serialize_hydrated(item)
 
+    @app.get("/search")
+    def search(
+        q: str = Query(default=""),
+        limit: int = Query(default=10, ge=1, le=50),
+        project: str | None = Query(default=None),
+        memory_type: str | None = Query(default=None, alias="type"),
+        tech: str | None = Query(default=None),
+        outcome: str | None = Query(default=None),
+        mode: str = Query(default="hybrid"),
+        include_private: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        vis = (
+            (Visibility.SHAREABLE.value, Visibility.PRIVATE.value)
+            if include_private
+            else (Visibility.SHAREABLE.value,)
+        )
+        filters = SearchFilters(
+            project=project,
+            memory_type=memory_type,
+            tech=tech,
+            outcome=outcome,
+            statuses=(MemoryStatus.APPROVED.value,),
+            visibilities=vis,
+        )
+        hits = svc.search(q, limit=limit, filters=filters, mode=mode)
+        return {
+            "query": q,
+            "count": len(hits),
+            "results": [
+                {
+                    "score": hit.score,
+                    "breakdown": asdict(hit.breakdown),
+                    "memory": _serialize_hydrated(
+                        HydratedMemory(
+                            memory=hit.memory,
+                            artifacts=hit.artifacts,
+                            entities=hit.entities,
+                        ),
+                        superseded_by_override=hit.superseded_by,
+                    ),
+                }
+                for hit in hits
+            ],
+        }
+
+    @app.post("/ask")
+    def ask(req: AskRequest) -> dict[str, Any]:
+        try:
+            resp = svc.ask(
+                req.question,
+                limit=req.limit,
+                project=req.project,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {
+            "question": resp.question,
+            "mode": resp.mode,
+            "answer": resp.answer,
+            "evidence_coverage_pct": resp.evidence_coverage_pct,
+            "citations": resp.citations,
+        }
+
 
     return app
