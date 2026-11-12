@@ -166,6 +166,11 @@ def create_app(
     )
     app.state.service = svc
 
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard() -> HTMLResponse:
+        html_path = _STATIC_DIR / "index.html"
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
@@ -181,6 +186,22 @@ def create_app(
     @app.get("/stats")
     def stats() -> dict[str, Any]:
         return asdict(svc.get_stats())
+
+    @app.get("/projects")
+    def projects() -> dict[str, Any]:
+        with Session(svc.db.engine) as sess:
+            rows = sess.exec(
+                select(Memory.project).where(
+                    Memory.status == MemoryStatus.APPROVED.value,
+                    Memory.deleted_at.is_(None),
+                )
+            ).all()
+        counts: dict[str, int] = {}
+        for proj in rows:
+            if proj:
+                counts[proj] = counts.get(proj, 0) + 1
+        items = [{"project": p, "count": c} for p, c in sorted(counts.items())]
+        return {"count": len(items), "projects": items}
 
     @app.post("/memories")
     def create_memory(req: MemoryPayloadRequest) -> dict[str, Any]:
