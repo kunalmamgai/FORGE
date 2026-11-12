@@ -297,5 +297,42 @@ def create_app(
             ],
         }
 
+    @app.get("/drafts")
+    def drafts() -> dict[str, Any]:
+        items = svc.list_drafts()
+        return {"count": len(items), "drafts": [_serialize_hydrated(i) for i in items]}
+
+    @app.post("/drafts/{memory_id}/confirm")
+    def confirm_draft(memory_id: str) -> dict[str, Any]:
+        try:
+            item = svc.confirm_draft(memory_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _serialize_hydrated(item)
+
+    @app.post("/drafts/{memory_id}/reject")
+    def reject_draft(memory_id: str) -> dict[str, str]:
+        try:
+            svc.reject_draft(memory_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"status": "archived", "id": memory_id}
+
+    @app.get("/export")
+    def export(
+        fmt: str = Query(default="markdown", alias="format"),
+        project: str | None = Query(default=None),
+        include_private: bool = Query(default=False),
+    ):
+        if fmt == "json":
+            text, _count = export_memories_json(
+                svc.db, project=project, include_private=include_private
+            )
+            return PlainTextResponse(text, media_type="application/json")
+        text, _count = export_memories_markdown(
+            svc.db, project=project, include_private=include_private
+        )
+        return PlainTextResponse(text, media_type="text/markdown")
+
 
     return app
