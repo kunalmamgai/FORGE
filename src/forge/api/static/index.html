@@ -178,8 +178,65 @@
     .form-grid label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 3px; }
     .empty { color: var(--muted); padding: 20px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; }
   </style>
-
 </head>
 <body>
+  <header>
+    <div class="brand">
+      <span>Forge</span>
+      <small>Local-First Engineering Memory Graph</small>
+    </div>
+    <div class="stats-bar" id="stats-bar">Loading stats...</div>
+  </header>
+
+  <nav>
+    <button class="tab-btn active" data-tab="search">Search &amp; Ask</button>
+    <button class="tab-btn" data-tab="drafts">Drafts Queue <span class="badge" id="draft-count">0</span></button>
+    <button class="tab-btn" data-tab="timeline">Timeline &amp; Weak Skills</button>
+  </nav>
+
+  <main>
+    <section id="tab-search" class="panel active">
+      <div class="controls">
+        <div class="wide">
+          <input id="q-input" type="text" placeholder="Search commits, bugs, decisions, or ask a question..." />
+          <button class="primary" id="btn-search">Search</button>
+          <button id="btn-ask">Ask</button>
+        </div>
+        <div>
+          <select id="f-mode">
+            <option value="hybrid">Mode: Hybrid</option>
+            <option value="fts">Mode: FTS5</option>
+            <option value="vector">Mode: Vector</option>
+          </select>
+        </div>
+        <div>
+          <select id="f-project"><option value="">All projects</option></select>
+        </div>
+        <div>
+          <select id="f-type">
+            <option value="">All types</option>
+            <option value="bug">bug</option>
+            <option value="decision">decision</option>
+            <option value="commit">commit</option>
+            <option value="pr">pr</option>
+            <option value="learning">learning</option>
+            <option value="dsa_attempt">dsa_attempt</option>
+            <option value="interview_note">interview_note</option>
+            <option value="project_update">project_update</option>
+          </select>
+        </div>
+        <div>
+          <select id="f-visibility">
+            <option value="true">Visibility: Shareable + Private</option>
+            <option value="false">Visibility: Shareable only</option>
+          </select>
+        </div>
+        <div><input id="f-since" type="text" placeholder="Since (e.g. 30d or 2026-01-01)" /></div>
+        <div><input id="f-until" type="text" placeholder="Until (e.g. 2026-12-31)" /></div>
+      </div>
+      <div id="ask-output"></div>
+      <div id="search-results"></div>
+
+  </main>
 </body>
 </html>
