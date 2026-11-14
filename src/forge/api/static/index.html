@@ -269,5 +269,37 @@
     </section>
   </main>
 
+  <dialog id="edit-dialog">
+    <h3 style="margin:0;">Edit Memory</h3>
+    <div class="form-grid">
+      <input type="hidden" id="edit-id" />
+      <div><label>Title</label><input id="edit-title" /></div>
+      <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+        <div><label>Type</label><input id="edit-type" /></div>
+        <div><label>Project</label><input id="edit-project" /></div>
+        <div><label>Outcome</label><input id="edit-outcome" /></div>
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+        <div><label>Visibility</label>
+          <select id="edit-visibility">
+            <option value="shareable">shareable</option>
+            <option value="private">private</option>
+            <option value="sensitive">sensitive</option>
+          </select>
+        </div>
+        <div><label>Technologies (comma-separated)</label><input id="edit-tech" /></div>
+      </div>
+      <div><label>What happened</label><textarea id="edit-happened"></textarea></div>
+      <div><label>Fix</label><textarea id="edit-fix"></textarea></div>
+      <div><label>Lesson</label><textarea id="edit-lesson"></textarea></div>
+      <div><label>Notes / Raw Content</label><textarea id="edit-raw"></textarea></div>
+      <div><label>Evidence (comma-separated e.g. commit:3f8a2c1, pr:#42)</label><input id="edit-evidence" /></div>
+    </div>
+    <div class="actions" style="justify-content:flex-end;">
+      <button id="edit-cancel">Cancel</button>
+      <button class="primary" id="edit-save">Save Changes</button>
+    </div>
+  </dialog>
+
 </body>
 </html>
