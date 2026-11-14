@@ -236,7 +236,38 @@
       </div>
       <div id="ask-output"></div>
       <div id="search-results"></div>
+    </section>
 
+    <section id="tab-drafts" class="panel">
+      <div id="drafts-list"></div>
+    </section>
+
+    <section id="tab-timeline" class="panel">
+      <div class="controls">
+        <div class="wide">
+          <select id="tl-project"></select>
+          <input id="tl-since" type="text" placeholder="Since (e.g. 6m)" style="max-width: 180px;" />
+          <input id="tl-until" type="text" placeholder="Until" style="max-width: 180px;" />
+          <button class="primary" id="btn-load-tl">Load Timeline</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div>
+          <h3>Project Timeline</h3>
+          <div id="timeline-list"></div>
+        </div>
+        <div>
+          <h3>Weak &amp; Active Skills</h3>
+          <div style="margin-bottom:10px;">
+            <label style="font-size:0.85rem; color:var(--muted);">
+              <input type="checkbox" id="skills-weak-only" checked style="width:auto;" /> Weak areas only
+            </label>
+          </div>
+          <div id="skills-list"></div>
+        </div>
+      </div>
+    </section>
   </main>
+
 </body>
 </html>
