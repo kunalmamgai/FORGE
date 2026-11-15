@@ -301,5 +301,31 @@
     </div>
   </dialog>
 
+  <script>
+    const JSON_HEADERS = { "Content-Type": "application/json" };
+
+    function el(tag, attrs = {}, text = null) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") node.className = v;
+        else node.setAttribute(k, v);
+      }
+      if (text !== null && text !== undefined) node.textContent = String(text);
+      return node;
+    }
+
+    async function apiJson(url, method = "GET", payload = null) {
+      const opts = { method };
+      if (method !== "GET" && method !== "HEAD") {
+        opts.headers = JSON_HEADERS;
+        opts.body = JSON.stringify(payload || {});
+      }
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+  </script>
 </body>
 </html>
