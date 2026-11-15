@@ -326,6 +326,75 @@
       return data;
     }
 
+    function renderMemoryCard(mem, opts = {}) {
+      const card = el("div", { class: "card" });
+      const head = el("div", { class: "card-head" });
+      head.appendChild(el("h4", { class: "card-title" }, mem.title));
+      const badges = el("div", { style: "display:flex; gap:6px; flex-wrap:wrap;" });
+      badges.appendChild(el("span", { class: "badge" }, mem.id));
+      badges.appendChild(el("span", { class: "badge" }, mem.type));
+      if (mem.visibility !== "shareable") badges.appendChild(el("span", { class: "badge warn" }, mem.visibility));
+      if (mem.superseded_by && mem.superseded_by.length) {
+        badges.appendChild(el("span", { class: "badge danger" }, "superseded by " + mem.superseded_by.join(", ")));
+      }
+      if (opts.score !== undefined) badges.appendChild(el("span", { class: "badge ok" }, "score " + Number(opts.score).toFixed(3)));
+      head.appendChild(badges);
+      card.appendChild(head);
+
+      const meta = el("div", { class: "meta-row" });
+      meta.appendChild(el("span", {}, `Project: ${mem.project || "-"}`));
+      meta.appendChild(el("span", {}, `• Date: ${(mem.occurred_at || "").slice(0, 10)}`));
+      meta.appendChild(el("span", {}, `• Outcome: ${mem.outcome || "-"}`));
+      if (mem.citations && mem.citations.length) {
+        meta.appendChild(el("span", {}, `• Evidence: ${mem.citations.join(", ")}`));
+      }
+      card.appendChild(meta);
+
+      for (const [label, val] of [
+        ["What happened:", mem.what_happened],
+        ["Fix:", mem.fix],
+        ["Lesson:", mem.lesson],
+        ["Notes:", mem.raw_content],
+      ]) {
+        if (val) {
+          const p = el("p", { class: "section-text" });
+          p.appendChild(el("span", { class: "section-label" }, label));
+          p.appendChild(document.createTextNode(val));
+          card.appendChild(p);
+        }
+      }
+
+      const actions = el("div", { class: "actions" });
+      if (opts.isDraft) {
+        const btnConfirm = el("button", { class: "success" }, "Confirm");
+        btnConfirm.onclick = async () => {
+          await apiJson(`/drafts/${mem.id}/confirm`, "POST", {});
+          await refreshAll();
+        };
+        const btnReject = el("button", { class: "danger" }, "Reject");
+        btnReject.onclick = async () => {
+          await apiJson(`/drafts/${mem.id}/reject`, "POST", {});
+          await refreshAll();
+        };
+        actions.appendChild(btnConfirm);
+        actions.appendChild(btnReject);
+      }
+      const btnEdit = el("button", {}, "Edit");
+      btnEdit.onclick = () => openEditModal(mem);
+      actions.appendChild(btnEdit);
+      if (!opts.isDraft) {
+        const btnDel = el("button", { class: "danger" }, "Archive");
+        btnDel.onclick = async () => {
+          await apiJson(`/memories/${mem.id}`, "DELETE", {});
+          await runSearch();
+          await refreshStats();
+        };
+        actions.appendChild(btnDel);
+      }
+      card.appendChild(actions);
+      return card;
+    }
+
   </script>
 </body>
 </html>
