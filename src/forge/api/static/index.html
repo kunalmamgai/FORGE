@@ -395,6 +395,83 @@
       return card;
     }
 
+    function openEditModal(mem) {
+      document.getElementById("edit-id").value = mem.id;
+      document.getElementById("edit-title").value = mem.title || "";
+      document.getElementById("edit-type").value = mem.type || "learning";
+      document.getElementById("edit-project").value = mem.project || "";
+      document.getElementById("edit-outcome").value = mem.outcome || "unknown";
+      document.getElementById("edit-visibility").value = mem.visibility || "shareable";
+      const techs = (mem.entities || []).filter((e) => e.kind === "technology").map((e) => e.name);
+      document.getElementById("edit-tech").value = techs.join(", ");
+      document.getElementById("edit-happened").value = mem.what_happened || "";
+      document.getElementById("edit-fix").value = mem.fix || "";
+      document.getElementById("edit-lesson").value = mem.lesson || "";
+      document.getElementById("edit-raw").value = mem.raw_content || "";
+      document.getElementById("edit-evidence").value = (mem.citations || []).join(", ");
+      document.getElementById("edit-dialog").showModal();
+    }
+
+    document.getElementById("edit-cancel").onclick = () => document.getElementById("edit-dialog").close();
+    document.getElementById("edit-save").onclick = async () => {
+      const id = document.getElementById("edit-id").value;
+      const splitList = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+      const payload = {
+        title: document.getElementById("edit-title").value,
+        type: document.getElementById("edit-type").value,
+        project: document.getElementById("edit-project").value || null,
+        outcome: document.getElementById("edit-outcome").value,
+        visibility: document.getElementById("edit-visibility").value,
+        technologies: splitList(document.getElementById("edit-tech").value),
+        what_happened: document.getElementById("edit-happened").value || null,
+        fix: document.getElementById("edit-fix").value || null,
+        lesson: document.getElementById("edit-lesson").value || null,
+        raw_content: document.getElementById("edit-raw").value,
+        evidence: splitList(document.getElementById("edit-evidence").value),
+      };
+      await apiJson(`/memories/${id}`, "PUT", payload);
+      document.getElementById("edit-dialog").close();
+      await refreshAll();
+    };
+
+    async function refreshStats() {
+      const s = await apiJson("/stats");
+      const bar = document.getElementById("stats-bar");
+      bar.replaceChildren();
+      for (const [label, val] of [
+        ["Approved:", s.approved_memories],
+        ["Drafts:", s.draft_memories],
+        ["Artifacts:", s.total_artifacts],
+        ["Evidence:", `${s.evidence_coverage_pct}%`],
+        ["p50:", `${s.p50_latency_ms}ms`],
+      ]) {
+        const span = el("span");
+        span.appendChild(document.createTextNode(label + " "));
+        span.appendChild(el("strong", {}, val));
+        bar.appendChild(span);
+      }
+      document.getElementById("draft-count").textContent = String(s.draft_memories);
+    }
+
+    async function loadProjects() {
+      const data = await apiJson("/projects");
+      const fProj = document.getElementById("f-project");
+      const tlProj = document.getElementById("tl-project");
+      const prevF = fProj.value;
+      const prevTl = tlProj.value;
+      fProj.replaceChildren(el("option", { value: "" }, "All projects"));
+      tlProj.replaceChildren();
+      if (!data.projects.length) {
+        tlProj.appendChild(el("option", { value: "" }, "(no projects yet)"));
+      }
+      for (const item of data.projects) {
+        fProj.appendChild(el("option", { value: item.project }, `${item.project} (${item.count})`));
+        tlProj.appendChild(el("option", { value: item.project }, `${item.project} (${item.count})`));
+      }
+      if (prevF) fProj.value = prevF;
+      if (prevTl) tlProj.value = prevTl;
+    }
+
   </script>
 </body>
 </html>
