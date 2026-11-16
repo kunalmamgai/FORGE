@@ -531,6 +531,54 @@
       }
     }
 
+    async function loadTimelineAndSkills() {
+      const proj = document.getElementById("tl-project").value;
+      const tlBox = document.getElementById("timeline-list");
+      tlBox.replaceChildren();
+      if (!proj) {
+        tlBox.appendChild(el("div", { class: "empty" }, "Select a project to view its timeline."));
+      } else {
+        const params = new URLSearchParams();
+        const s = document.getElementById("tl-since").value.trim();
+        const u = document.getElementById("tl-until").value.trim();
+        if (s) params.set("since", s);
+        if (u) params.set("until", u);
+        const data = await apiJson(`/timeline/${encodeURIComponent(proj)}?${params.toString()}`);
+        if (!data.events.length) {
+          tlBox.appendChild(el("div", { class: "empty" }, "No events in this time window."));
+        } else {
+          for (const ev of data.events) tlBox.appendChild(renderMemoryCard(ev));
+        }
+      }
+
+      const weakOnly = document.getElementById("skills-weak-only").checked;
+      const skData = await apiJson(`/skills?weak_only=${weakOnly}`);
+      const skBox = document.getElementById("skills-list");
+      skBox.replaceChildren();
+      if (!skData.skills.length) {
+        skBox.appendChild(el("div", { class: "empty" }, "No confirmed skills matched."));
+        return;
+      }
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Skill", "Count", "Fails", "Weakness", "Evidence"]) hr.appendChild(el("th", {}, h));
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tbody = el("tbody");
+      for (const sk of skData.skills) {
+        const tr = el("tr");
+        tr.appendChild(el("td", {}, sk.name));
+        tr.appendChild(el("td", {}, sk.memory_count));
+        tr.appendChild(el("td", {}, sk.failure_count));
+        tr.appendChild(el("td", {}, Number(sk.weakness_score).toFixed(2)));
+        tr.appendChild(el("td", {}, (sk.evidence_citations || []).slice(0, 2).join(", ")));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      skBox.appendChild(tbl);
+    }
+
   </script>
 </body>
 </html>
