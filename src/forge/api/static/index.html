@@ -472,6 +472,52 @@
       if (prevTl) tlProj.value = prevTl;
     }
 
+    async function runSearch() {
+      const params = new URLSearchParams({
+        q: document.getElementById("q-input").value,
+        mode: document.getElementById("f-mode").value,
+        include_private: document.getElementById("f-visibility").value,
+        limit: "20",
+      });
+      for (const [param, id] of [
+        ["project", "f-project"],
+        ["type", "f-type"],
+        ["since", "f-since"],
+        ["until", "f-until"],
+      ]) {
+        const val = document.getElementById(id).value.trim();
+        if (val) params.set(param, val);
+      }
+      document.getElementById("ask-output").replaceChildren();
+      const res = await apiJson(`/search?${params.toString()}`);
+      const box = document.getElementById("search-results");
+      box.replaceChildren();
+      if (!res.results.length) {
+        box.appendChild(el("div", { class: "empty" }, "No matching memories found."));
+        return;
+      }
+      for (const hit of res.results) {
+        box.appendChild(renderMemoryCard(hit.memory, { score: hit.score }));
+      }
+    }
+
+    async function runAsk() {
+      const q = document.getElementById("q-input").value.trim();
+      if (!q) return runSearch();
+      const payload = {
+        question: q,
+        project: document.getElementById("f-project").value || null,
+        since: document.getElementById("f-since").value.trim() || null,
+        until: document.getElementById("f-until").value.trim() || null,
+      };
+      const resp = await apiJson("/ask", "POST", payload);
+      const askBox = document.getElementById("ask-output");
+      askBox.replaceChildren(
+        el("div", { class: "answer-box" }, `[${resp.mode} | evidence ${resp.evidence_coverage_pct}%]\n\n${resp.answer}`)
+      );
+      await runSearch();
+    }
+
   </script>
 </body>
 </html>
