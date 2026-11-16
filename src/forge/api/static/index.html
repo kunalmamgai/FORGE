@@ -579,6 +579,23 @@
       skBox.appendChild(tbl);
     }
 
+    async function refreshAll() {
+      await Promise.all([refreshStats(), loadProjects(), loadDrafts()]);
+      await runSearch();
+      await loadTimelineAndSkills();
+    }
+
+    for (const btn of document.querySelectorAll(".tab-btn")) {
+      btn.onclick = () => {
+        for (const b of document.querySelectorAll(".tab-btn")) b.classList.remove("active");
+        for (const p of document.querySelectorAll(".panel")) p.classList.remove("active");
+        btn.classList.add("active");
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+        if (btn.dataset.tab === "drafts") loadDrafts();
+        if (btn.dataset.tab === "timeline") loadTimelineAndSkills();
+      };
+    }
+
   </script>
 </body>
 </html>
