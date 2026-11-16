@@ -518,6 +518,19 @@
       await runSearch();
     }
 
+    async function loadDrafts() {
+      const data = await apiJson("/drafts");
+      const box = document.getElementById("drafts-list");
+      box.replaceChildren();
+      if (!data.drafts.length) {
+        box.appendChild(el("div", { class: "empty" }, "Drafts queue is empty."));
+        return;
+      }
+      for (const d of data.drafts) {
+        box.appendChild(renderMemoryCard(d, { isDraft: true }));
+      }
+    }
+
   </script>
 </body>
 </html>
