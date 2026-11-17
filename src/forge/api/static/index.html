@@ -596,6 +596,13 @@
       };
     }
 
+    document.getElementById("btn-search").onclick = () => runSearch().catch((e) => alert(e.message));
+    document.getElementById("btn-ask").onclick = () => runAsk().catch((e) => alert(e.message));
+    document.getElementById("q-input").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
+    document.getElementById("btn-load-tl").onclick = () => loadTimelineAndSkills().catch((e) => alert(e.message));
+    document.getElementById("skills-weak-only").onchange = () => loadTimelineAndSkills();
+
+    refreshAll().catch((e) => console.error(e));
   </script>
 </body>
 </html>
