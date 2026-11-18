@@ -348,6 +348,8 @@ class HybridRetriever:
                         idx = 1
                         for row in rows:
                             mid = row["memory_id"]
+                            if float(row["distance"]) > 0.92:
+                                continue
                             if mid in eligible_map and mid not in ranks:
                                 ranks[mid] = idx
                                 idx += 1
@@ -376,7 +378,8 @@ class HybridRetriever:
             v_arr = np.array(unpack_vector(row.vector_blob), dtype=np.float32)
             v_norm = float(np.linalg.norm(v_arr)) or 1.0
             cos = float(np.dot(q_arr, v_arr) / (q_norm * v_norm))
-            sims.append((row.memory_id, cos))
+            if cos >= 0.08:
+                sims.append((row.memory_id, cos))
 
         sims.sort(key=lambda item: item[1], reverse=True)
         return {mid: idx + 1 for idx, (mid, _sim) in enumerate(sims[:limit])}
