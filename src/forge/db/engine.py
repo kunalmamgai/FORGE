@@ -95,7 +95,7 @@ class DatabaseManager:
     @contextmanager
     def session(self) -> Iterator[Session]:
         """Yield a SQLModel session with automatic commit/rollback on exit."""
-        with Session(self.engine) as sess:
+        with Session(self.engine, expire_on_commit=False) as sess:
             try:
                 yield sess
                 sess.commit()
@@ -390,7 +390,12 @@ class DatabaseManager:
             conn.commit()
         with Session(self.engine) as sess:
             ids = list(
-                sess.exec(select(Memory.id)).all()
+                sess.exec(
+                    select(Memory.id).where(
+                        Memory.deleted_at.is_(None),
+                        Memory.status == "approved",
+                    )
+                ).all()
             )
         for mid in ids:
             self.sync_memory_fts(mid)
