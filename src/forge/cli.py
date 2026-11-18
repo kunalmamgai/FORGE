@@ -155,7 +155,7 @@ def add(
     ),
     limit: int = typer.Option(50, "--limit", help="Max git commits to scan."),
     since: str | None = typer.Option(
-        None, "--since", help="Git --since filter (e.g. '2 weeks ago')."
+        None, "--after", help="Git --after filter (e.g. '2 weeks ago')."
     ),
     include_all: bool = typer.Option(
         False, "--all", help="Include merge and noise commits from git."
@@ -214,7 +214,7 @@ def add(
         template = render_editor_template(memory_type=memory_type, project=project)
         edited = click.edit(template, extension=".md")
         if edited is None or edited.strip() == template.strip():
-            console.print("[yellow]Aborted:[/yellow] editor left unchanged.")
+            console.print("[yellow]Aborted:[/yellow] no changes made in editor.")
             raise typer.Exit(code=0)
         draft = parse_markdown_memory(edited)
         if private or sensitive:
@@ -267,7 +267,7 @@ def search(
     tech: str | None = typer.Option(None, "--tech"),
     outcome: str | None = typer.Option(None, "--outcome", "-o"),
     since: str | None = typer.Option(
-        None, "--since", help="ISO date or relative duration (7d, 30d, 6m)."
+        None, "--after", help="ISO date or relative duration (7d, 30d, 6m)."
     ),
     until: str | None = typer.Option(None, "--until", help="ISO date or relative duration."),
     limit: int = typer.Option(10, "--limit", "-k", min=1, max=50),
@@ -360,7 +360,7 @@ def search(
 def ask(
     question: str = typer.Argument(..., help="Question to answer grounded in your work history."),
     project: str | None = typer.Option(None, "--project", "-p"),
-    since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
+    since: str | None = typer.Option(None, "--after", help="ISO date or relative (7d, 30d, 6m)."),
     until: str | None = typer.Option(None, "--until", help="ISO date or relative duration."),
     limit: int = typer.Option(6, "--limit", "-k", min=1, max=20),
     no_private: bool = typer.Option(
@@ -448,7 +448,7 @@ def show(memory_id: str = typer.Argument(..., help="Memory ID to inspect.")) -> 
 @app.command()
 def timeline(
     project: str = typer.Argument(..., help="Project name."),
-    since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
+    since: str | None = typer.Option(None, "--after", help="ISO date or relative (7d, 30d, 6m)."),
     until: str | None = typer.Option(None, "--until", help="ISO date or relative duration."),
     limit: int = typer.Option(50, "--limit", min=1, max=200),
 ) -> None:
