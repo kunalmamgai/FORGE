@@ -80,7 +80,7 @@ class OllamaEmbeddingProvider:
         self,
         model_name: str = "nomic-embed-text",
         base_url: str = "http://127.0.0.1:11434",
-        timeout: float = 30.0,
+        timeout: float = 25.0,
     ) -> None:
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
@@ -124,7 +124,7 @@ class OpenAIEmbeddingProvider:
         model_name: str = "text-embedding-3-small",
         base_url: str = "https://api.openai.com/v1",
         api_key_env: str = "OPENAI_API_KEY",
-        timeout: float = 30.0,
+        timeout: float = 25.0,
     ) -> None:
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
