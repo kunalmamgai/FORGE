@@ -30,6 +30,13 @@ forge add
 forge add --from-git . --project my-repo --limit 50
 ```
 
+## Backup, Reindexing & Evaluation
 
-## Local API & Backup
-`forge serve` | `forge export`
+
+```powershell
+forge export --format markdown --out .\memories-backup
+forge export --format json --out .\forge-backup.json
+forge reindex
+forge stats
+forge eval .\eval_questions.json
+```
