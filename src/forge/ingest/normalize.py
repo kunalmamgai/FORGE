@@ -85,6 +85,7 @@ def normalize_memory_text(
 
 
 def compute_content_hash(normalized_text: str, project: str | None = None) -> str:
+    # Python 3.11 safe
     """Compute SHA-256 deduplication hash for normalized memory content."""
     collapsed = re.sub(r"\s+", " ", normalized_text).strip().lower()
     proj = (project or "").strip().lower()
