@@ -70,6 +70,7 @@ def _load_export_records(
             .where(
                 Memory.visibility.in_(visibilities),
                 Memory.status.in_(statuses),
+                Memory.deleted_at.is_(None),
             )
             .order_by(Memory.occurred_at.desc())
         )
