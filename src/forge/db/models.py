@@ -99,6 +99,12 @@ class EntityLinkStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class MemoryLinkType(StrEnum):
+    SUPERSEDES = "supersedes"
+    RELATES_TO = "relates_to"
+    CAUSED_BY = "caused_by"
+
+
 class ForgeMeta(SQLModel, table=True):
     """Key-value store for database metadata and active vector index parameters."""
 
@@ -110,7 +116,9 @@ class ForgeMeta(SQLModel, table=True):
 
 class Memory(SQLModel, table=True):
     """A first-class engineering event with structured context and provenance."""
+
     __tablename__ = "memories"
+
     id: str = Field(default_factory=new_id, primary_key=True)
     type: str = Field(default=MemoryType.LEARNING.value, index=True)
     title: str = Field(index=True)
@@ -133,9 +141,11 @@ class Memory(SQLModel, table=True):
     importance: float = Field(default=0.5, ge=0.0, le=1.0)
     status: str = Field(default=MemoryStatus.APPROVED.value, index=True)
     visibility: str = Field(default=Visibility.SHAREABLE.value, index=True)
+    deleted_at: datetime | None = Field(default=None, index=True)
     tags_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, default="[]"))
     embedding_id: str | None = Field(default=None)
     extraction_prompt_version: str | None = Field(default=None)
+
     @property
     def tags(self) -> list[str]:
         """Decode stored tags JSON array."""
@@ -144,6 +154,7 @@ class Memory(SQLModel, table=True):
             return [str(x) for x in loaded] if isinstance(loaded, list) else []
         except json.JSONDecodeError:
             return []
+
     def set_tags(self, tags: list[str]) -> None:
         """Normalize and store tags as JSON."""
         cleaned = sorted({t.strip() for t in tags if t and t.strip()}, key=str.lower)
@@ -248,6 +259,22 @@ class MemoryEmbedding(SQLModel, table=True):
     chunking_strategy: str = Field(default="whole_memory_v1")
     text_hash: str
     vector_blob: bytes
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class MemoryLink(SQLModel, table=True):
+    """Directed edge between two Memories (supersedes, relates_to, caused_by)."""
+
+    __tablename__ = "memory_links"
+
+    source_id: str = Field(
+        foreign_key="memories.id", primary_key=True, index=True, ondelete="CASCADE"
+    )
+    target_id: str = Field(
+        foreign_key="memories.id", primary_key=True, index=True, ondelete="CASCADE"
+    )
+    link_type: str = Field(default=MemoryLinkType.RELATES_TO.value, primary_key=True)
+    note: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = Field(default_factory=utcnow)
 
 
