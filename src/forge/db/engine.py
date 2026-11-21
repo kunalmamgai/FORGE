@@ -106,6 +106,7 @@ class DatabaseManager:
     def initialize(self) -> None:
         """Create relational tables, run additive migrations, and ensure FTS5 exists."""
         SQLModel.metadata.create_all(self.engine)
+        self._run_migrations()
         with self.raw_connection() as conn:
             conn.execute(
                 """
@@ -325,7 +326,7 @@ class DatabaseManager:
         """Refresh the FTS5 index document for a single Memory and its linked graph nodes."""
         with Session(self.engine) as sess:
             mem = sess.get(Memory, memory_id)
-            if mem is None:
+            if mem is None or mem.deleted_at is not None:
                 self.delete_memory_fts(memory_id)
                 return
 
