@@ -85,7 +85,6 @@ def normalize_memory_text(
 
 
 def compute_content_hash(normalized_text: str, project: str | None = None) -> str:
-    # Python 3.11 safe
     """Compute SHA-256 deduplication hash for normalized memory content."""
     collapsed = re.sub(r"\s+", " ", normalized_text).strip().lower()
     proj = (project or "").strip().lower()
@@ -216,6 +215,7 @@ def render_memory_markdown(
     fix: str | None,
     lesson: str | None,
     raw_content: str,
+    include_empty_sections: bool = False,
 ) -> str:
     """Serialize a Memory into lossless YAML-frontmatter Markdown."""
     frontmatter: dict[str, Any] = {
@@ -238,14 +238,14 @@ def render_memory_markdown(
 
     dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
     parts = [f"---\n{dumped}\n---\n", f"# {title}\n"]
-    if what_happened:
-        parts.append(f"## What happened\n{what_happened.strip()}\n")
-    if fix:
-        parts.append(f"## Fix\n{fix.strip()}\n")
-    if lesson:
-        parts.append(f"## Lesson\n{lesson.strip()}\n")
-    if (raw_content and raw_content.strip()):
-        parts.append(f"## Notes\n{raw_content.strip()}\n")
+    if what_happened or include_empty_sections:
+        parts.append(f"## What happened\n{(what_happened or '').strip()}\n")
+    if fix or include_empty_sections:
+        parts.append(f"## Fix\n{(fix or '').strip()}\n")
+    if lesson or include_empty_sections:
+        parts.append(f"## Lesson\n{(lesson or '').strip()}\n")
+    if (raw_content and raw_content.strip()) or include_empty_sections:
+        parts.append(f"## Notes\n{(raw_content or '').strip()}\n")
     if evidence_strings:
         ev_lines = "\n".join(f"- {ev}" for ev in evidence_strings)
         parts.append(f"## Evidence\n{ev_lines}\n")
