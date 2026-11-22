@@ -352,6 +352,102 @@ class MemoryService:
                         source=entity_source,
                     )
                 )
+    def update_memory(
+        self,
+        memory_id: str,
+        draft: ParsedMemoryDraft,
+        *,
+        entity_source: str = "manual",
+    ) -> AddMemoryResult:
+        """Redact, update an existing Memory, and conditionally refresh indexes."""
+        red_counts: dict[str, int] = {}
+
+        def _redact_field(value: str | None) -> str | None:
+            if value is None:
+                return None
+            res = self.redactor.redact(value)
+            for k, v in res.redacted_counts.items():
+                red_counts[k] = red_counts.get(k, 0) + v
+            return res.text
+
+        title = _redact_field(draft.title) or "Untitled memory"
+        raw_content = _redact_field(draft.raw_content) or title
+        summary = _redact_field(draft.summary)
+        what_happened = _redact_field(draft.what_happened)
+        fix = _redact_field(draft.fix)
+        lesson = _redact_field(draft.lesson)
+
+        normalized = normalize_memory_text(
+            title=title,
+            raw_content=raw_content,
+            project=draft.project,
+            summary=summary,
+            what_happened=what_happened,
+            fix=fix,
+            lesson=lesson,
+            tags=draft.tags,
+            technologies=draft.technologies,
+        )
+        c_hash = compute_content_hash(normalized, draft.project)
+
+        with self.db.session() as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None or mem.deleted_at is not None:
+                raise KeyError(f"Memory '{memory_id}' not found.")
+
+            old_hash = mem.content_hash
+            missing_embedding = mem.embedding_id is None
+
+            mem.type = draft.memory_type
+            mem.title = title
+            mem.project = draft.project.strip() if draft.project else None
+            mem.raw_content = raw_content
+            mem.normalized_text = normalized
+            mem.summary = summary
+            mem.what_happened = what_happened
+            mem.fix = fix
+            mem.lesson = lesson
+            mem.outcome = draft.outcome
+            mem.difficulty = draft.difficulty
+            if draft.occurred_at is not None:
+                occ = draft.occurred_at
+                mem.occurred_at = occ if occ.tzinfo else occ.replace(tzinfo=UTC)
+            mem.visibility = draft.visibility
+            mem.content_hash = c_hash
+            mem.updated_at = datetime.now(UTC)
+            mem.set_tags(draft.tags)
+            if old_hash != c_hash:
+                mem.embedding_id = None
+            sess.add(mem)
+            sess.flush()
+
+            entity_status = (
+                EntityLinkStatus.PROPOSED.value
+                if mem.status == MemoryStatus.DRAFT.value
+                else EntityLinkStatus.CONFIRMED.value
+            )
+            self._sync_memory_relations(
+                sess,
+                mem=mem,
+                evidence=draft.evidence,
+                technologies=draft.technologies,
+                entity_status=entity_status,
+                entity_source=entity_source,
+                replace=True,
+            )
+            mem_status = mem.status
+
+        if True:
+            self.db.sync_memory_fts(memory_id)
+            if old_hash != c_hash or missing_embedding:
+                self._embed_single_memory(memory_id, normalized, c_hash)
+        else:
+            self.db.delete_memory_fts(memory_id)
+            self.db.delete_vec_embedding(memory_id)
+
+        hydrated = self.get_memory(memory_id)
+        assert hydrated is not None
+        return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
     def _embed_single_memory(self, memory_id: str, normalized_text: str, text_hash: str) -> bool:
         if not self.embedding_provider.is_available:
             return False
