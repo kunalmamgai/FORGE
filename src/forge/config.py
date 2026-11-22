@@ -47,6 +47,7 @@ class RetrievalConfig(BaseModel):
     recency_weight: float = 0.25
     recency_half_life_days: float = 90.0
     importance_weight: float = 0.15
+    superseded_multiplier: float = 0.5
 
 
 class RedactionConfig(BaseModel):
