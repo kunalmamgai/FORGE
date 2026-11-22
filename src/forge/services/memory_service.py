@@ -285,6 +285,73 @@ class MemoryService:
         hydrated = self.get_memory(mem_id)
         assert hydrated is not None
         return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+    def _sync_memory_relations(
+        self,
+        sess: Session,
+        *,
+        mem: Memory,
+        evidence: list[EvidenceSpec],
+        technologies: list[str],
+        entity_status: str,
+        entity_source: str,
+        replace: bool,
+    ) -> None:
+        """Link artifacts and project/technology entities for a Memory."""
+        if replace:
+            for old_art in sess.exec(
+                select(MemoryArtifact).where(MemoryArtifact.memory_id == mem.id)
+            ).all():
+                sess.delete(old_art)
+            for old_ent in sess.exec(
+                select(MemoryEntity).where(MemoryEntity.memory_id == mem.id)
+            ).all():
+                sess.delete(old_ent)
+            sess.flush()
+
+        for spec in evidence:
+            art = self._get_or_create_artifact(sess, spec)
+            if sess.get(MemoryArtifact, (mem.id, art.id)) is None:
+                sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=art.id, role="evidence"))
+
+        if mem.project:
+            proj_ent = self._get_or_create_entity(sess, EntityKind.PROJECT.value, mem.project)
+            if (
+                sess.get(
+                    MemoryEntity,
+                    (mem.id, proj_ent.id, EntityRelation.CONTRIBUTED_TO.value),
+                )
+                is None
+            ):
+                sess.add(
+                    MemoryEntity(
+                        memory_id=mem.id,
+                        entity_id=proj_ent.id,
+                        relation=EntityRelation.CONTRIBUTED_TO.value,
+                        status=entity_status,
+                        source=entity_source,
+                    )
+                )
+
+        tech_relation = (
+            EntityRelation.FIXED.value
+            if mem.type == MemoryType.BUG.value
+            else EntityRelation.USED.value
+        )
+        for tech in technologies:
+            cleaned = tech.strip()
+            if not cleaned:
+                continue
+            t_ent = self._get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, cleaned)
+            if sess.get(MemoryEntity, (mem.id, t_ent.id, tech_relation)) is None:
+                sess.add(
+                    MemoryEntity(
+                        memory_id=mem.id,
+                        entity_id=t_ent.id,
+                        relation=tech_relation,
+                        status=entity_status,
+                        source=entity_source,
+                    )
+                )
     def _embed_single_memory(self, memory_id: str, normalized_text: str, text_hash: str) -> bool:
         if not self.embedding_provider.is_available:
             return False
@@ -520,6 +587,8 @@ class MemoryService:
             Visibility.SHAREABLE.value,
             Visibility.PRIVATE.value,
         ),
+        since: datetime | None = None,
+        until: datetime | None = None,
         limit: int = 50,
     ) -> list[HydratedMemory]:
         """Return chronological engineering memories for a project."""
@@ -698,6 +767,8 @@ class MemoryService:
         *,
         limit: int = 6,
         project: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
         include_private: bool = True,
     ) -> AskResponse:
         """Answer a question grounded strictly in retrieved memories and cited artifacts."""
@@ -717,6 +788,8 @@ class MemoryService:
             limit=limit,
             filters=SearchFilters(
                 project=project,
+                since=since,
+                until=until,
                 visibilities=allowed_vis,
             ),
             mode="hybrid",
@@ -735,6 +808,7 @@ class MemoryService:
                     "project": hit.memory.project,
                     "occurred_at": hit.memory.occurred_at.date().isoformat(),
                     "evidence": ev,
+                    "superseded_by": hit.superseded_by,
                 }
             )
 
@@ -969,70 +1043,3 @@ class MemoryService:
             p95_latency_ms=round(p95, 3),
             active_days=len(active_days),
         )
-    def _sync_memory_relations(
-        self,
-        sess: Session,
-        *,
-        mem: Memory,
-        evidence: list[EvidenceSpec],
-        technologies: list[str],
-        entity_status: str,
-        entity_source: str,
-        replace: bool,
-    ) -> None:
-        """Link artifacts and project/technology entities for a Memory."""
-        if replace:
-            for old_art in sess.exec(
-                select(MemoryArtifact).where(MemoryArtifact.memory_id == mem.id)
-            ).all():
-                sess.delete(old_art)
-            for old_ent in sess.exec(
-                select(MemoryEntity).where(MemoryEntity.memory_id == mem.id)
-            ).all():
-                sess.delete(old_ent)
-            sess.flush()
-
-        for spec in evidence:
-            art = self._get_or_create_artifact(sess, spec)
-            if sess.get(MemoryArtifact, (mem.id, art.id)) is None:
-                sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=art.id, role="evidence"))
-
-        if mem.project:
-            proj_ent = self._get_or_create_entity(sess, EntityKind.PROJECT.value, mem.project)
-            if (
-                sess.get(
-                    MemoryEntity,
-                    (mem.id, proj_ent.id, EntityRelation.CONTRIBUTED_TO.value),
-                )
-                is None
-            ):
-                sess.add(
-                    MemoryEntity(
-                        memory_id=mem.id,
-                        entity_id=proj_ent.id,
-                        relation=EntityRelation.CONTRIBUTED_TO.value,
-                        status=entity_status,
-                        source=entity_source,
-                    )
-                )
-
-        tech_relation = (
-            EntityRelation.FIXED.value
-            if mem.type == MemoryType.BUG.value
-            else EntityRelation.USED.value
-        )
-        for tech in technologies:
-            cleaned = tech.strip()
-            if not cleaned:
-                continue
-            t_ent = self._get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, cleaned)
-            if sess.get(MemoryEntity, (mem.id, t_ent.id, tech_relation)) is None:
-                sess.add(
-                    MemoryEntity(
-                        memory_id=mem.id,
-                        entity_id=t_ent.id,
-                        relation=tech_relation,
-                        status=entity_status,
-                        source=entity_source,
-                    )
-                )
