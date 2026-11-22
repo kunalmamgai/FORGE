@@ -21,6 +21,8 @@ from forge.db.models import (
     MemoryArtifact,
     MemoryEmbedding,
     MemoryEntity,
+    MemoryLink,
+    MemoryLinkType,
     MemoryStatus,
     SearchLog,
     Visibility,
@@ -30,6 +32,56 @@ from forge.providers.base import EmbeddingProvider, RerankerProvider
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]+")
 _RELATIVE_TIME_RE = re.compile(r"^\s*(\d+)\s*(min|h|d|w|mo|m|y)\s*$", re.IGNORECASE)
 _ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_time_filter(
+    value: str | None,
+    *,
+    end_of_day: bool = False,
+    now: datetime | None = None,
+) -> datetime | None:
+    """Parse ISO date/datetime or relative strings (e.g. `7d`, `30d`, `6m`, `2w`, `1y`)."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+
+    ref = now or datetime.now(UTC)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=UTC)
+
+    rel_match = _RELATIVE_TIME_RE.match(text)
+    if rel_match:
+        amount = int(rel_match.group(1))
+        unit = rel_match.group(2).lower()
+        if unit == "min":
+            return ref - timedelta(minutes=amount)
+        if unit == "h":
+            return ref - timedelta(hours=amount)
+        if unit == "d":
+            return ref - timedelta(days=amount)
+        if unit == "w":
+            return ref - timedelta(weeks=amount)
+        if unit in {"m", "mo"}:
+            return ref - timedelta(days=30 * amount)
+        if unit == "y":
+            return ref - timedelta(days=365 * amount)
+
+    if _ISO_DATE_ONLY_RE.match(text):
+        dt = datetime.fromisoformat(text).replace(tzinfo=UTC)
+        if end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return dt
+
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid time filter '{value}'. Use ISO date/datetime (2026-11-18) "
+            "or relative duration (e.g. 24h, 7d, 30d, 6m, 1y)."
+        ) from exc
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 def build_fts_query(raw_query: str) -> str:
@@ -74,6 +126,7 @@ class SearchFilters:
 @dataclass
 class ScoreBreakdown:
     """Detailed ranking contribution breakdown for `--explain`."""
+
     fts_rank: int | None = None
     vec_rank: int | None = None
     fts_score: float = 0.0
@@ -81,15 +134,19 @@ class ScoreBreakdown:
     recency_score: float = 0.0
     importance_score: float = 0.0
     rerank_score: float | None = None
+    superseded_penalty: float = 1.0
+    superseded_by: list[str] = field(default_factory=list)
     final_score: float = 0.0
 
 
 @dataclass
 class SearchHit:
     """A single hydrated search result with linked artifacts and entities."""
+
     memory: Memory
     artifacts: list[Artifact] = field(default_factory=list)
     entities: list[tuple[Entity, MemoryEntity]] = field(default_factory=list)
+    superseded_by: list[str] = field(default_factory=list)
     score: float = 0.0
     breakdown: ScoreBreakdown = field(default_factory=ScoreBreakdown)
 
@@ -102,6 +159,7 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 class HybridRetriever:
     """Executes FTS5 + vector hybrid search with metadata filtering and logging."""
+
     def __init__(
         self,
         db: DatabaseManager,
@@ -113,6 +171,7 @@ class HybridRetriever:
         self.embedding_provider = embedding_provider
         self.config = retrieval_config
         self.reranker = reranker
+
     def search(
         self,
         query: str,
@@ -178,6 +237,7 @@ class HybridRetriever:
         now = datetime.now(UTC)
         k = max(self.config.rrf_k, 1)
         half_life = max(self.config.recency_half_life_days, 1.0)
+        superseded_map = self._load_superseded_by_map(list(candidate_ids))
         scored: list[tuple[Memory, float, ScoreBreakdown]] = []
 
         for mid in candidate_ids:
@@ -191,12 +251,15 @@ class HybridRetriever:
             recency_score = math.exp(-math.log(2.0) * age_days / half_life)
             importance_score = min(max(mem.importance * mem.confidence, 0.0), 1.0)
 
-            total = (
+            base_total = (
                 self.config.fts_weight * f_score
                 + self.config.vector_weight * v_score
                 + self.config.recency_weight * recency_score
                 + self.config.importance_weight * importance_score
             )
+            superseding_ids = superseded_map.get(mid, [])
+            penalty = self.config.superseded_multiplier if superseding_ids else 1.0
+            total = base_total * penalty
             breakdown = ScoreBreakdown(
                 fts_rank=f_rank,
                 vec_rank=v_rank,
@@ -204,6 +267,8 @@ class HybridRetriever:
                 vec_score=round(v_score, 4),
                 recency_score=round(recency_score, 4),
                 importance_score=round(importance_score, 4),
+                superseded_penalty=penalty,
+                superseded_by=superseding_ids,
                 final_score=round(total, 4),
             )
             scored.append((mem, total, breakdown))
@@ -237,9 +302,10 @@ class HybridRetriever:
         if log_search:
             self._record_log(query_stripped, mode, t0, hits)
         return hits
+
     def _load_filtered_memories(self, filters: SearchFilters) -> list[Memory]:
         with Session(self.db.engine) as sess:
-            stmt = select(Memory)
+            stmt = select(Memory).where(Memory.deleted_at.is_(None))
             if filters.statuses:
                 stmt = stmt.where(Memory.status.in_(list(filters.statuses)))
             if filters.visibilities:
@@ -277,6 +343,7 @@ class HybridRetriever:
                 return filtered
 
             return rows
+
     def _fts_search(
         self, query: str, eligible_map: dict[str, Memory], limit: int
     ) -> dict[str, int]:
@@ -309,6 +376,7 @@ class HybridRetriever:
                 if rank_idx > limit:
                     break
         return ranks
+
     def _vector_search(
         self, query: str, eligible_map: dict[str, Memory], limit: int
     ) -> dict[str, int]:
@@ -383,6 +451,7 @@ class HybridRetriever:
 
         sims.sort(key=lambda item: item[1], reverse=True)
         return {mid: idx + 1 for idx, (mid, _sim) in enumerate(sims[:limit])}
+
     def _load_superseded_by_map(self, target_ids: list[str]) -> dict[str, list[str]]:
         """Map superseded memory IDs -> active superseding memory IDs."""
         if not target_ids:
@@ -402,6 +471,7 @@ class HybridRetriever:
         for target_id, source_id in rows:
             mapping.setdefault(target_id, []).append(source_id)
         return mapping
+
     def _hydrate_hits(
         self,
         items: list[tuple[Memory, float, ScoreBreakdown]],
@@ -411,6 +481,7 @@ class HybridRetriever:
         if not items:
             return []
         ids = [m.id for m, _, _ in items]
+        superseded_map = self._load_superseded_by_map(ids)
         with Session(self.db.engine) as sess:
             art_rows = sess.exec(
                 select(MemoryArtifact.memory_id, Artifact)
@@ -439,16 +510,21 @@ class HybridRetriever:
             arts = art_map.get(mem.id, [])
             if require_evidence and not arts:
                 continue
+            sup_by = superseded_map.get(mem.id, [])
+            if sup_by and not bd.superseded_by:
+                bd.superseded_by = sup_by
             hits.append(
                 SearchHit(
                     memory=mem,
                     artifacts=arts,
                     entities=ent_map.get(mem.id, []),
+                    superseded_by=sup_by,
                     score=score,
                     breakdown=bd,
                 )
             )
         return hits
+
     def _record_log(self, query: str, mode: str, start_time: float, hits: list[SearchHit]) -> None:
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         has_ev = bool(hits and hits[0].artifacts)
@@ -462,3 +538,4 @@ class HybridRetriever:
                     top_result_has_evidence=has_ev,
                 )
             )
+
