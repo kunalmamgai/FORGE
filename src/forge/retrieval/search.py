@@ -538,4 +538,3 @@ class HybridRetriever:
                     top_result_has_evidence=has_ev,
                 )
             )
-
