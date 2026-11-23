@@ -147,6 +147,7 @@ class ForgeStats:
 
 class MemoryService:
     """Facade owning all Forge database, retrieval, ingestion, and AI operations."""
+
     def __init__(self, config: ForgeConfig) -> None:
         self.config = config
         self.config.ensure_dirs()
@@ -164,6 +165,7 @@ class MemoryService:
             retrieval_config=config.retrieval,
             reranker=self.reranker_provider,
         )
+
     def _get_or_create_artifact(self, sess: Session, spec: EvidenceSpec) -> Artifact:
         return self.db.get_or_create_artifact(
             sess,
@@ -174,8 +176,10 @@ class MemoryService:
             uri=spec.uri,
             metadata_json=json.dumps(spec.metadata),
         )
+
     def _get_or_create_entity(self, sess: Session, kind: str, name: str) -> Entity:
         return self.db.get_or_create_entity(sess, kind, name)
+
     def add_memory(
         self,
         draft: ParsedMemoryDraft,
@@ -285,6 +289,7 @@ class MemoryService:
         hydrated = self.get_memory(mem_id)
         assert hydrated is not None
         return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+
     def _sync_memory_relations(
         self,
         sess: Session,
@@ -352,6 +357,7 @@ class MemoryService:
                         source=entity_source,
                     )
                 )
+
     def update_memory(
         self,
         memory_id: str,
@@ -448,6 +454,7 @@ class MemoryService:
         hydrated = self.get_memory(memory_id)
         assert hydrated is not None
         return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+
     def delete_memory(self, memory_id: str, *, hard: bool = False) -> None:
         """Soft-delete (default) or permanently hard-delete a Memory and its indexes."""
         with self.db.session() as sess:
@@ -465,6 +472,86 @@ class MemoryService:
 
         self.db.delete_memory_fts(memory_id)
         self.db.delete_vec_embedding(memory_id)
+
+    def link_memories(
+        self,
+        source_id: str,
+        target_id: str,
+        link_type: str = MemoryLinkType.RELATES_TO.value,
+        *,
+        note: str | None = None,
+    ) -> MemoryLink:
+        """Create a directed MemoryLink (`supersedes`, `relates_to`, `caused_by`)."""
+        valid_types = {t.value for t in MemoryLinkType}
+        if link_type not in valid_types:
+            raise ValueError(
+                f"Invalid link type '{link_type}'. Choose from: {', '.join(sorted(valid_types))}."
+            )
+        if source_id == target_id:
+            raise ValueError("Cannot link a memory to itself.")
+
+        with self.db.session() as sess:
+            src = sess.get(Memory, source_id)
+            tgt = sess.get(Memory, target_id)
+            if src is None or src.deleted_at is not None:
+                raise KeyError(f"Source memory '{source_id}' not found.")
+            if tgt is None or tgt.deleted_at is not None:
+                raise KeyError(f"Target memory '{target_id}' not found.")
+
+            if link_type == MemoryLinkType.SUPERSEDES.value:
+                queue = deque([target_id])
+                visited = {target_id}
+                while queue:
+                    curr = queue.popleft()
+                    if curr == source_id:
+                        raise ValueError(
+                            f"Cannot create supersedes link '{source_id}' -> '{target_id}': "
+                            "would create a transitive supersedes cycle."
+                        )
+                    next_targets = sess.exec(
+                        select(MemoryLink.target_id).where(
+                            MemoryLink.source_id == curr,
+                            MemoryLink.link_type == MemoryLinkType.SUPERSEDES.value,
+                        )
+                    ).all()
+                    for nxt in next_targets:
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            queue.append(nxt)
+
+            existing = sess.get(MemoryLink, (source_id, target_id, link_type))
+            if existing is not None:
+                if note is not None:
+                    existing.note = note
+                    sess.add(existing)
+                sess.flush()
+                sess.refresh(existing)
+                return existing
+
+            link = MemoryLink(
+                source_id=source_id,
+                target_id=target_id,
+                link_type=link_type,
+                note=note,
+            )
+            sess.add(link)
+            sess.flush()
+            sess.refresh(link)
+            return link
+
+    def unlink_memories(
+        self,
+        source_id: str,
+        target_id: str,
+        link_type: str,
+    ) -> None:
+        """Delete an existing directed MemoryLink."""
+        with self.db.session() as sess:
+            link = sess.get(MemoryLink, (source_id, target_id, link_type))
+            if link is None:
+                raise KeyError(f"Link '{source_id}' -[{link_type}]-> '{target_id}' not found.")
+            sess.delete(link)
+
     def _embed_single_memory(self, memory_id: str, normalized_text: str, text_hash: str) -> bool:
         if not self.embedding_provider.is_available:
             return False
@@ -485,6 +572,7 @@ class MemoryService:
             chunking_strategy=self.config.embedding.chunking_strategy,
         )
         return True
+
     def ingest_git(
         self,
         repo_path: Path,
@@ -510,6 +598,7 @@ class MemoryService:
             embedding_version=self.config.embedding.version,
             chunking_strategy=self.config.embedding.chunking_strategy,
         )
+
     def get_memory(
         self,
         memory_id: str,
@@ -578,6 +667,7 @@ class MemoryService:
             ]
 
         return HydratedMemory(memory=mem, artifacts=arts, entities=ents, links=links)
+
     def list_drafts(self) -> list[HydratedMemory]:
         """Return all active memories in `draft` status or with proposed entity edges."""
         with Session(self.db.engine) as sess:
@@ -606,6 +696,7 @@ class MemoryService:
             if item is not None:
                 results.append(item)
         return results
+
     def confirm_draft(self, memory_id: str, *, confirm_entities: bool = True) -> HydratedMemory:
         """Approve a draft memory and optionally confirm its proposed entity links."""
         with self.db.session() as sess:
@@ -633,6 +724,7 @@ class MemoryService:
         hydrated = self.get_memory(memory_id)
         assert hydrated is not None
         return hydrated
+
     def reject_draft(self, memory_id: str) -> None:
         """Archive a draft memory and reject any proposed entity edges."""
         with self.db.session() as sess:
@@ -653,6 +745,7 @@ class MemoryService:
                 sess.add(link)
         self.db.delete_memory_fts(memory_id)
         self.db.delete_vec_embedding(memory_id)
+
     def record_review(self, memory_id: str, recall_score: int) -> Review:
         """Record a spaced-repetition review event using SM-2-style interval scaling."""
         score = max(1, min(5, recall_score))
@@ -682,6 +775,7 @@ class MemoryService:
             sess.add(review)
             sess.flush()
             return review
+
     def search(
         self,
         query: str,
@@ -692,6 +786,7 @@ class MemoryService:
     ) -> list[SearchHit]:
         """Run hybrid retrieval."""
         return self.retriever.search(query, limit=limit, filters=filters, mode=mode)
+
     def get_project_timeline(
         self,
         project: str,
@@ -731,6 +826,7 @@ class MemoryService:
             if item is not None:
                 results.append(item)
         return results
+
     def get_skill_profile(
         self,
         *,
@@ -848,6 +944,7 @@ class MemoryService:
         else:
             summaries.sort(key=lambda s: (s.memory_count, s.solved_count), reverse=True)
         return summaries
+
     def find_related_failures(
         self,
         topic: str,
@@ -874,6 +971,7 @@ class MemoryService:
             or bool(hit.memory.fix)
         ]
         return failures[:limit] if failures else candidates[:limit]
+
     def ask(
         self,
         question: str,
@@ -986,6 +1084,7 @@ class MemoryService:
             hits=hits,
             evidence_coverage_pct=coverage,
         )
+
     @staticmethod
     def _synthesize_no_llm(question: str, hits: list[SearchHit], citations: list[dict]) -> str:
         lines = [
@@ -1019,6 +1118,7 @@ class MemoryService:
         if checklist:
             lines.extend(["", "Previous fixes & actions:", *checklist])
         return "\n".join(lines)
+
     def reindex_embeddings(self, *, force: bool = False) -> ReindexSummary:
         """Rebuild FTS5 and re-embed approved memories using the current EmbeddingProvider."""
         fts_count = self.db.rebuild_fts()
@@ -1108,6 +1208,7 @@ class MemoryService:
             skipped_cached=len(reused),
             fts_rebuilt=fts_count,
         )
+
     def get_stats(self) -> ForgeStats:
         """Compute local-only usage, coverage, and search latency statistics."""
         with Session(self.db.engine) as sess:
