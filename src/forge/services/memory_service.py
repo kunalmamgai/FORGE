@@ -448,6 +448,23 @@ class MemoryService:
         hydrated = self.get_memory(memory_id)
         assert hydrated is not None
         return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+    def delete_memory(self, memory_id: str, *, hard: bool = False) -> None:
+        """Soft-delete (default) or permanently hard-delete a Memory and its indexes."""
+        with self.db.session() as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None or (not hard and mem.deleted_at is not None):
+                raise KeyError(f"Memory '{memory_id}' not found.")
+            if hard:
+                sess.delete(mem)
+            else:
+                now = datetime.now(UTC)
+                mem.deleted_at = now
+                mem.status = MemoryStatus.ARCHIVED.value
+                mem.updated_at = now
+                sess.add(mem)
+
+        self.db.delete_memory_fts(memory_id)
+        self.db.delete_vec_embedding(memory_id)
     def _embed_single_memory(self, memory_id: str, normalized_text: str, text_hash: str) -> bool:
         if not self.embedding_provider.is_available:
             return False
