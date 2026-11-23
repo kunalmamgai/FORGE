@@ -437,7 +437,7 @@ class MemoryService:
             )
             mem_status = mem.status
 
-        if True:
+        if mem_status == MemoryStatus.APPROVED.value:
             self.db.sync_memory_fts(memory_id)
             if old_hash != c_hash or missing_embedding:
                 self._embed_single_memory(memory_id, normalized, c_hash)
