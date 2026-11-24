@@ -89,3 +89,44 @@ def _resolve_git_paths(repo_path: Path) -> tuple[Path, Path]:
     raw_dir = Path(gdir.stdout.strip())
     git_dir = raw_dir if raw_dir.is_absolute() else (repo_root / raw_dir).resolve()
     return repo_root, git_dir
+
+
+def build_hook_block(
+    *,
+    repo_root: Path,
+    git_dir: Path,
+    forge_cmd: list[str],
+    project: str | None = None,
+) -> str:
+    """Build the marker-delimited POSIX shell block for `.git/hooks/post-commit`."""
+    lock_posix = to_posix_hook_path(git_dir / "forge-hook.lock")
+    repo_posix = to_posix_hook_path(repo_root)
+    quoted_cmd = " ".join(shlex.quote(part) for part in forge_cmd)
+    ingest_args = f"add --from-git {shlex.quote(repo_posix)} --limit 1"
+    if project:
+        ingest_args += f" --project {shlex.quote(project)}"
+
+    lines = [
+        _START_MARKER,
+        "(",
+        f"  LOCK_FILE={shlex.quote(lock_posix)}",
+        "  NOW_TS=$(date +%s 2>/dev/null || echo 0)",
+        '  if [ -f "$LOCK_FILE" ]; then',
+        '    LOCK_TS=$(stat -c %Y "$LOCK_FILE" 2>/dev/null '
+        '|| stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)',
+        "    AGE=$((NOW_TS - LOCK_TS))",
+        '    if [ "$AGE" -ge 0 ] && [ "$AGE" -lt 60 ]; then',
+        '      LOCK_PID=$(cat "$LOCK_FILE" 2>/dev/null || echo "")',
+        '      if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then',
+        "        exit 0",
+        "      fi",
+        "    fi",
+        '    rm -f "$LOCK_FILE"',
+        "  fi",
+        "  trap 'rm -f \"$LOCK_FILE\"' EXIT INT TERM",
+        '  echo $$ > "$LOCK_FILE"',
+        f"  {quoted_cmd} {ingest_args}",
+        ") </dev/null >/dev/null 2>&1 &",
+        _END_MARKER,
+    ]
+    return "\n".join(lines)
