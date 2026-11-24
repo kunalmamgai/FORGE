@@ -54,7 +54,8 @@ def _format_hydrated_for_mcp(item: HydratedMemory) -> dict[str, Any]:
         "raw_content": mem.raw_content,
         "tags": mem.tags,
         "citations": item.citation_strings(),
-                "artifacts": [
+        "superseded_by": item.superseded_by,
+        "artifacts": [
             {
                 "kind": a.kind,
                 "repo": a.repo,
@@ -90,7 +91,8 @@ def _format_hit_for_mcp(hit: SearchHit) -> dict[str, Any]:
         "lesson": mem.lesson,
         "tags": mem.tags,
         "citations": citations,
-                "entities": [
+        "superseded_by": hit.superseded_by,
+        "entities": [
             {"kind": ent.kind, "name": ent.name, "relation": link.relation}
             for ent, link in hit.entities
         ],
