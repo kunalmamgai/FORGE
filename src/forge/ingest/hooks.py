@@ -181,3 +181,43 @@ def install_git_hook(
         preserved_existing=preserved,
         command_preview=" ".join(forge_cmd),
     )
+
+
+def uninstall_git_hook(repo_path: Path) -> HookResult:
+    """Remove only Forge's block from `.git/hooks/post-commit`, keeping user hooks intact."""
+    repo_root, git_dir = _resolve_git_paths(repo_path)
+    hook_path = git_dir / "hooks" / "post-commit"
+    lock_path = git_dir / "forge-hook.lock"
+    if lock_path.exists():
+        lock_path.unlink(missing_ok=True)
+
+    if not hook_path.exists():
+        return HookResult(
+            repo_root=repo_root,
+            hook_path=hook_path,
+            installed=False,
+            preserved_existing=False,
+        )
+
+    existing = hook_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    stripped = _BLOCK_RE.sub("\n", existing).strip()
+    meaningful = [
+        ln for ln in stripped.splitlines() if ln.strip() and not ln.strip().startswith("#!")
+    ]
+    if not meaningful:
+        hook_path.unlink(missing_ok=True)
+        return HookResult(
+            repo_root=repo_root,
+            hook_path=hook_path,
+            installed=False,
+            preserved_existing=False,
+        )
+
+    with hook_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(stripped + "\n")
+    return HookResult(
+        repo_root=repo_root,
+        hook_path=hook_path,
+        installed=False,
+        preserved_existing=True,
+    )
