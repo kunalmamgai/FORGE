@@ -130,3 +130,54 @@ def build_hook_block(
         _END_MARKER,
     ]
     return "\n".join(lines)
+
+
+def install_git_hook(
+    repo_path: Path,
+    *,
+    project: str | None = None,
+    home_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> HookResult:
+    """Install a non-blocking Forge `post-commit` hook preserving any existing script."""
+    repo_root, git_dir = _resolve_git_paths(repo_path)
+    hooks_dir = git_dir / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_path = hooks_dir / "post-commit"
+
+    forge_cmd = resolve_forge_command(home_dir=home_dir, db_path=db_path)
+    block = build_hook_block(
+        repo_root=repo_root,
+        git_dir=git_dir,
+        forge_cmd=forge_cmd,
+        project=project,
+    )
+
+    existing = ""
+    preserved = False
+    if hook_path.exists():
+        existing = hook_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        cleaned = _BLOCK_RE.sub("\n", existing).strip()
+        if cleaned and cleaned != "#!/bin/sh":
+            preserved = True
+        base = cleaned if cleaned else "#!/bin/sh"
+        if not base.startswith("#!"):
+            base = "#!/bin/sh\n\n" + base
+        content = f"{base}\n\n{block}\n"
+    else:
+        content = f"#!/bin/sh\n\n{block}\n"
+
+    with hook_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+    try:
+        os.chmod(hook_path, 0o755)
+    except OSError:
+        pass
+
+    return HookResult(
+        repo_root=repo_root,
+        hook_path=hook_path,
+        installed=True,
+        preserved_existing=preserved,
+        command_preview=" ".join(forge_cmd),
+    )
