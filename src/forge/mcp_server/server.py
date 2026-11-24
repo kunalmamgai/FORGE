@@ -54,8 +54,7 @@ def _format_hydrated_for_mcp(item: HydratedMemory) -> dict[str, Any]:
         "raw_content": mem.raw_content,
         "tags": mem.tags,
         "citations": item.citation_strings(),
-        "superseded_by": item.superseded_by,
-        "artifacts": [
+                "artifacts": [
             {
                 "kind": a.kind,
                 "repo": a.repo,
@@ -91,8 +90,7 @@ def _format_hit_for_mcp(hit: SearchHit) -> dict[str, Any]:
         "lesson": mem.lesson,
         "tags": mem.tags,
         "citations": citations,
-        "superseded_by": hit.superseded_by,
-        "entities": [
+                "entities": [
             {"kind": ent.kind, "name": ent.name, "relation": link.relation}
             for ent, link in hit.entities
         ],
@@ -115,7 +113,7 @@ def create_mcp_server(
             "source artifacts. When capturing a new engineering insight or fix via propose_memory, "
             "it enters as a draft awaiting explicit user confirmation."
         ),
-        version="0.1.0",
+        version="0.2.0",
     )
 
     @mcp.tool(name="search_memories", annotations=_READ_ONLY_ANNOTATIONS)
@@ -216,6 +214,63 @@ def create_mcp_server(
             "topic": topic,
             "count": len(hits),
             "failures": [_format_hit_for_mcp(h) for h in hits],
+        }
+
+    @mcp.tool(name="propose_memory", annotations=_PROPOSE_ANNOTATIONS)
+    def propose_memory(
+        title: str,
+        memory_type: str = MemoryType.LEARNING.value,
+        project: str | None = None,
+        what_happened: str | None = None,
+        fix: str | None = None,
+        lesson: str | None = None,
+        artifacts: list[str] | None = None,
+        technologies: list[str] | None = None,
+        tags: list[str] | None = None,
+        raw_content: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a structured engineering memory draft for human review (`status='draft'`)."""
+        valid_types = {t.value for t in MemoryType}
+        resolved_type = memory_type if memory_type in valid_types else MemoryType.LEARNING.value
+        ev_specs = [
+            parse_evidence_spec(str(ev), default_project=project)
+            for ev in (artifacts or [])
+            if str(ev).strip()
+        ]
+        resolved_raw = raw_content.strip() if raw_content and raw_content.strip() else title.strip()
+
+        draft = ParsedMemoryDraft(
+            title=title.strip(),
+            raw_content=resolved_raw,
+            memory_type=resolved_type,
+            project=project.strip() if project else None,
+            what_happened=what_happened,
+            fix=fix,
+            lesson=lesson,
+            source_type=SourceType.MCP.value,
+            visibility=Visibility.SHAREABLE.value,
+            tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
+            technologies=[str(t).strip() for t in (technologies or []) if str(t).strip()],
+            evidence=ev_specs,
+        )
+        res = svc.add_memory(
+            draft,
+            status=MemoryStatus.DRAFT.value,
+            entity_status=EntityLinkStatus.PROPOSED.value,
+            entity_source="mcp",
+            deduplicate=True,
+        )
+        mem = res.hydrated.memory
+        return {
+            "memory_id": mem.id,
+            "status": mem.status,
+            "deduplicated": res.deduplicated,
+            "redacted_counts": res.redacted_counts,
+            "message": (
+                f"Existing {mem.status} memory matched by content hash."
+                if res.deduplicated
+                else f"Draft created. Confirm with `forge confirm {mem.id}` to make it searchable."
+            ),
         }
 
     return mcp
