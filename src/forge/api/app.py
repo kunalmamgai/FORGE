@@ -274,9 +274,13 @@ def create_app(
         memory_type: str | None = Query(default=None, alias="type"),
         tech: str | None = Query(default=None),
         outcome: str | None = Query(default=None),
+        since: str | None = Query(default=None),
+        until: str | None = Query(default=None),
         mode: str = Query(default="hybrid"),
         include_private: bool = Query(default=True),
     ) -> dict[str, Any]:
+        since_dt = _parse_optional_time(since)
+        until_dt = _parse_optional_time(until, end_of_day=True)
         vis = (
             (Visibility.SHAREABLE.value, Visibility.PRIVATE.value)
             if include_private
@@ -287,6 +291,8 @@ def create_app(
             memory_type=memory_type,
             tech=tech,
             outcome=outcome,
+            since=since_dt,
+            until=until_dt,
             statuses=(MemoryStatus.APPROVED.value,),
             visibilities=vis,
         )
@@ -313,11 +319,15 @@ def create_app(
 
     @app.post("/ask")
     def ask(req: AskRequest) -> dict[str, Any]:
+        since_dt = _parse_optional_time(req.since)
+        until_dt = _parse_optional_time(req.until, end_of_day=True)
         try:
             resp = svc.ask(
                 req.question,
                 limit=req.limit,
                 project=req.project,
+                since=since_dt,
+                until=until_dt,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -332,9 +342,13 @@ def create_app(
     @app.get("/timeline/{project}")
     def timeline(
         project: str,
+        since: str | None = Query(default=None),
+        until: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ) -> dict[str, Any]:
-        items = svc.get_project_timeline(project, limit=limit)
+        since_dt = _parse_optional_time(since)
+        until_dt = _parse_optional_time(until, end_of_day=True)
+        items = svc.get_project_timeline(project, since=since_dt, until=until_dt, limit=limit)
         return {
             "project": project,
             "count": len(items),
