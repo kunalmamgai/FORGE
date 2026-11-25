@@ -166,6 +166,22 @@ def create_app(
     )
     app.state.service = svc
 
+    @app.middleware("http")
+    async def require_json_on_mutations(request: Request, call_next):
+        """Reject non-JSON mutating requests to guard localhost against browser form/CORS CSRF."""
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return JSONResponse(
+                    status_code=415,
+                    content={
+                        "detail": (
+                            "Mutating endpoints strictly require Content-Type: application/json"
+                        )
+                    },
+                )
+        return await call_next(request)
+
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
         html_path = _STATIC_DIR / "index.html"
@@ -415,6 +431,5 @@ def create_app(
             svc.db, project=project, include_private=include_private
         )
         return PlainTextResponse(text, media_type="text/markdown")
-
 
     return app
