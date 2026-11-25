@@ -161,7 +161,7 @@ def create_app(
     svc = service or MemoryService(config or load_config())
     app = FastAPI(
         title="Forge Engineering Memory API",
-        version="0.1.0",
+        version="0.2.0",
         description="Local-first, evidence-linked personal engineering memory graph.",
     )
     app.state.service = svc
@@ -218,6 +218,53 @@ def create_app(
         if item is None:
             raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found")
         return _serialize_hydrated(item)
+
+    @app.put("/memories/{memory_id}")
+    def update_memory(memory_id: str, req: MemoryPayloadRequest) -> dict[str, Any]:
+        try:
+            res = svc.update_memory(memory_id, _to_draft(req))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "redacted_counts": res.redacted_counts,
+            "memory": _serialize_hydrated(res.hydrated),
+        }
+
+    @app.delete("/memories/{memory_id}")
+    def delete_memory(memory_id: str, hard: bool = Query(default=False)) -> dict[str, str]:
+        try:
+            svc.delete_memory(memory_id, hard=hard)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"status": "deleted" if hard else "archived", "id": memory_id}
+
+    @app.post("/links")
+    def create_link(req: LinkRequest) -> dict[str, Any]:
+        try:
+            link = svc.link_memories(req.source_id, req.target_id, req.link_type, note=req.note)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "source_id": link.source_id,
+            "target_id": link.target_id,
+            "link_type": link.link_type,
+            "note": link.note,
+        }
+
+    @app.delete("/links")
+    def delete_link(req: LinkRequest) -> dict[str, str]:
+        try:
+            svc.unlink_memories(req.source_id, req.target_id, req.link_type)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "status": "unlinked",
+            "source_id": req.source_id,
+            "target_id": req.target_id,
+            "link_type": req.link_type,
+        }
 
     @app.get("/search")
     def search(
