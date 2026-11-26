@@ -493,6 +493,24 @@ def edit(memory_id: str = typer.Argument(..., help="Memory ID to edit in $EDITOR
 
 
 @app.command()
+def delete(
+    memory_id: str = typer.Argument(..., help="Memory ID to archive or permanently delete."),
+    hard: bool = typer.Option(False, "--hard", help="Permanently delete row and cascade links."),
+) -> None:
+    """Soft-delete (archive) a memory by default, or hard-delete with `--hard`."""
+    svc = _state.get_service()
+    try:
+        svc.delete_memory(memory_id, hard=hard)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    if hard:
+        console.print(f"[red]Permanently deleted memory[/red] {memory_id}")
+    else:
+        console.print(f"[yellow]Soft-deleted (archived) memory[/yellow] {memory_id}")
+
+
+@app.command()
 def timeline(
     project: str = typer.Argument(..., help="Project name."),
     since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
