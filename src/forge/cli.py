@@ -789,6 +789,47 @@ def serve(
     uvicorn.run(fastapi_app, host=cfg.server.host, port=cfg.server.port)
 
 
+@hook_app.command("install")
+def hook_install(
+    repo_path: Path = typer.Argument(Path("."), help="Path to git repository."),
+    project: str | None = typer.Option(None, "--project", "-p", help="Override project name."),
+) -> None:
+    """Install a non-blocking git post-commit hook for automatic Forge ingestion."""
+    try:
+        res = install_git_hook(
+            repo_path,
+            project=project,
+            home_dir=_state.home_dir,
+            db_path=_state.db_path,
+        )
+    except Exception as exc:
+        console.print(f"[red]Hook installation failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    note = " (preserved existing hook)" if res.preserved_existing else ""
+    console.print(
+        f"[green]Installed post-commit hook[/green] at {res.hook_path}{note}\n"
+        f"  Command: {res.command_preview}"
+    )
+
+
+@hook_app.command("uninstall")
+def hook_uninstall(
+    repo_path: Path = typer.Argument(Path("."), help="Path to git repository."),
+) -> None:
+    """Remove Forge's post-commit hook block while keeping any user hooks intact."""
+    try:
+        res = uninstall_git_hook(repo_path)
+    except Exception as exc:
+        console.print(f"[red]Hook removal failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if res.preserved_existing:
+        console.print(
+            f"[yellow]Removed Forge block from[/yellow] {res.hook_path} (kept existing hook)"
+        )
+    else:
+        console.print(f"[yellow]Removed Forge post-commit hook[/yellow] from {res.repo_root}")
+
+
 @app.command()
 def mcp() -> None:
     """Run the Forge MCP server over stdio."""
@@ -800,3 +841,7 @@ def mcp() -> None:
 def main() -> None:
     """CLI script entrypoint."""
     app()
+
+
+if __name__ == "__main__":
+    main()
