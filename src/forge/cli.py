@@ -446,6 +446,53 @@ def show(memory_id: str = typer.Argument(..., help="Memory ID to inspect.")) -> 
 
 
 @app.command()
+def edit(memory_id: str = typer.Argument(..., help="Memory ID to edit in $EDITOR.")) -> None:
+    """Open an existing memory as YAML-frontmatter Markdown in $EDITOR and update it."""
+    svc = _state.get_service()
+    item = svc.get_memory(memory_id)
+    if item is None:
+        console.print(f"[red]Memory '{memory_id}' not found.[/red]")
+        raise typer.Exit(code=1)
+
+    m = item.memory
+    techs = [ent.name for ent, _lk in item.entities if ent.kind == EntityKind.TECHNOLOGY.value]
+    original_md = render_memory_markdown(
+        memory_id=m.id,
+        title=m.title,
+        memory_type=m.type,
+        project=m.project,
+        occurred_at=m.occurred_at,
+        outcome=m.outcome,
+        difficulty=m.difficulty,
+        visibility=m.visibility,
+        status=m.status,
+        tags=m.tags,
+        technologies=techs,
+        evidence_strings=[_format_artifact_citation(a) for a in item.artifacts],
+        summary=m.summary,
+        what_happened=m.what_happened,
+        fix=m.fix,
+        lesson=m.lesson,
+        raw_content=m.raw_content,
+        include_empty_sections=True,
+    )
+    edited = click.edit(original_md, extension=".md")
+    if edited is None or not edited.strip() or edited.strip() == original_md.strip():
+        console.print("[yellow]No changes made; edit canceled.[/yellow]")
+        return
+
+    draft = parse_markdown_memory(edited)
+    res = svc.update_memory(memory_id, draft)
+    updated = res.hydrated.memory
+    console.print(
+        f"[green]Updated memory[/green] [bold]{updated.id}[/bold] "
+        f"[{updated.status}] {updated.title}"
+    )
+    if res.redacted_counts:
+        console.print(f"  [yellow]Redacted sensitive spans:[/yellow] {res.redacted_counts}")
+
+
+@app.command()
 def timeline(
     project: str = typer.Argument(..., help="Project name."),
     since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
