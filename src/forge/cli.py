@@ -511,6 +511,51 @@ def delete(
 
 
 @app.command()
+def link(
+    source_id: str = typer.Argument(..., help="Source memory ID (e.g. newer decision)."),
+    target_id: str = typer.Argument(..., help="Target memory ID (e.g. superseded memory)."),
+    link_type: str = typer.Option(
+        MemoryLinkType.RELATES_TO.value,
+        "--type",
+        "-t",
+        help="supersedes|relates_to|caused_by",
+    ),
+    note: str | None = typer.Option(None, "--note", help="Optional rationale for the link."),
+) -> None:
+    """Create a directed link between two memories."""
+    svc = _state.get_service()
+    try:
+        created = svc.link_memories(source_id, target_id, link_type, note=note)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]Linked[/green] {created.source_id} -[{created.link_type}]-> {created.target_id}"
+    )
+
+
+@app.command()
+def unlink(
+    source_id: str = typer.Argument(..., help="Source memory ID."),
+    target_id: str = typer.Argument(..., help="Target memory ID."),
+    link_type: str = typer.Option(
+        MemoryLinkType.RELATES_TO.value,
+        "--type",
+        "-t",
+        help="supersedes|relates_to|caused_by",
+    ),
+) -> None:
+    """Remove an existing directed link between two memories."""
+    svc = _state.get_service()
+    try:
+        svc.unlink_memories(source_id, target_id, link_type)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[yellow]Unlinked[/yellow] {source_id} -[{link_type}]-> {target_id}")
+
+
+@app.command()
 def timeline(
     project: str = typer.Argument(..., help="Project name."),
     since: str | None = typer.Option(None, "--since", help="ISO date or relative (7d, 30d, 6m)."),
