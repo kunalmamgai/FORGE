@@ -39,3 +39,18 @@ def test_redactor_masks_tokens_credentials_and_pii() -> None:
     assert "[REDACTED:DB_URI]" not in res.text  # Preserves scheme + host
     assert "postgresql://[REDACTED:CREDENTIALS]@prod-db.internal:5432/app" in res.text
     assert res.total_redactions >= 10
+
+
+def test_redactor_preserves_commit_shas_public_urls_and_localhost() -> None:
+    redactor = SecretRedactor(enabled=True, allowlist=["safe-allowlisted-token"])
+    raw = (
+        "Commit 3f8a2c1d9e0b7a6c5d4e3f2a1b0c9d8e7f6a5b4c fixed CORS on "
+        "http://localhost:8000/api/auth and follows https://modelcontextprotocol.io/docs "
+        "using safe-allowlisted-token."
+    )
+    res = redactor.redact(raw)
+    assert "3f8a2c1d9e0b7a6c5d4e3f2a1b0c9d8e7f6a5b4c" in res.text
+    assert "http://localhost:8000/api/auth" in res.text
+    assert "https://modelcontextprotocol.io/docs" in res.text
+    assert "safe-allowlisted-token" in res.text
+    assert res.total_redactions == 0
