@@ -73,3 +73,56 @@ def test_git_ingest_filters_noise_redacts_secrets_and_deduplicates(
     assert any(a.kind == "commit" for a in hits[0].artifacts)
     assert any(a.kind == "file" and a.external_id == "auth.py" for a in hits[0].artifacts)
     assert any(e.name == "Python" for e, _ in hits[0].entities)
+
+
+def test_markdown_roundtrip_and_visibility_filtering(
+    forge_service: MemoryService, tmp_path: Path
+) -> None:
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Fix race condition in queue worker",
+            raw_content="Added idempotency keys.",
+            memory_type=MemoryType.BUG.value,
+            project="queue-service",
+            what_happened="Duplicate messages processed concurrently.",
+            fix="Enforced unique idempotency key per job.",
+            lesson="Consumers must be idempotent.",
+            technologies=["Python", "Redis"],
+            tags=["concurrency"],
+            evidence=[parse_evidence_spec("commit:91c3f2a", "queue-service")],
+        )
+    )
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Private interview debrief",
+            raw_content="Notes for self.",
+            visibility=Visibility.PRIVATE.value,
+        )
+    )
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Sensitive incident details",
+            raw_content="Confidential customer impact.",
+            visibility=Visibility.SENSITIVE.value,
+        )
+    )
+
+    export_dir = tmp_path / "exported_md"
+    _bundle, count = export_memories_markdown(forge_service.db, output_path=export_dir)
+    assert count == 1  # Only shareable exported by default
+
+    json_path = tmp_path / "export.json"
+    _jtext, jcount = export_memories_json(
+        forge_service.db, output_path=json_path, include_private=True
+    )
+    assert jcount == 2  # Shareable + private, still excludes sensitive
+
+    # Import exported Markdown into a fresh Forge DB and verify lossless round-trip
+    drafts = import_markdown_path(export_dir)
+    assert len(drafts) == 1
+    d = drafts[0]
+    assert d.title == "Fix race condition in queue worker"
+    assert d.project == "queue-service"
+    assert "Redis" in d.technologies
+    assert d.lesson == "Consumers must be idempotent."
+    assert any(e.kind == "commit" and e.sha == "91c3f2a" for e in d.evidence)
