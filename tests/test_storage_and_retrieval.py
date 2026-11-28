@@ -100,3 +100,57 @@ def test_evidence_graph_hybrid_search_and_no_llm_ask(forge_service: MemoryServic
     assert id3 not in ask_resp.answer
     assert "commit:realtime-dashboard@3f8a2c1" in ask_resp.answer
     assert ask_resp.evidence_coverage_pct == 100.0
+
+
+def test_draft_confirm_reject_and_reindex_model_churn(forge_service: MemoryService) -> None:
+    draft_res = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Proposed Kafka consumer offset race note",
+            raw_content="AI suggested link to distributed systems concept.",
+            memory_type=MemoryType.BUG.value,
+            project="orders-worker",
+            technologies=["Kafka"],
+            evidence=[parse_evidence_spec("commit:91c3f2a", "orders-worker")],
+        ),
+        status=MemoryStatus.DRAFT.value,
+        entity_status=EntityLinkStatus.PROPOSED.value,
+        entity_source="llm",
+    )
+    did = draft_res.hydrated.memory.id
+
+    # Draft must not appear in approved search before confirmation
+    assert forge_service.search("Kafka consumer offset") == []
+    assert len(forge_service.list_drafts()) == 1
+
+    confirmed = forge_service.confirm_draft(did)
+    assert confirmed.memory.status == MemoryStatus.APPROVED.value
+    assert all(link.status == EntityLinkStatus.CONFIRMED.value for _, link in confirmed.entities)
+
+    hits = forge_service.search("Kafka consumer offset")
+    assert [h.memory.id for h in hits] == [did]
+
+    # Switch embedding model & dimension and verify clean reindex
+    forge_service.embedding_provider = DeterministicHashEmbedder(model_name="test-hash-96", dim=96)
+    forge_service.retriever.embedding_provider = forge_service.embedding_provider
+    summary = forge_service.reindex_embeddings()
+    assert summary.model_name == "test-hash-96"
+    assert summary.vector_dim == 96
+    assert summary.reembedded_count == 1
+    assert forge_service.db.get_meta("active_vector_dim") == "96"
+
+    # Rejecting archives and removes from search indexes
+    forge_service.reject_draft(did)
+    assert forge_service.search("Kafka consumer offset") == []
+
+
+def test_cloud_llm_requires_explicit_consent(
+    forge_service: MemoryService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_auth_memories(forge_service)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-fake-key")
+    forge_service.config.llm.provider = "openai"
+    forge_service.config.llm.allow_cloud_llm = False
+    forge_service.llm_provider = OpenAICompatibleLLMProvider(allow_cloud=False)
+
+    with pytest.raises(PermissionError, match="allow_cloud_llm"):
+        forge_service.ask("Summarize my auth bugs")
