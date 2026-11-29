@@ -43,3 +43,58 @@ def test_parse_time_filter_supports_relative_and_iso() -> None:
 
     with pytest.raises(ValueError, match="Invalid time filter"):
         parse_time_filter("not-a-date")
+
+
+def test_update_memory_redacts_keeps_drafts_unindexed_and_skips_unchanged_reembed(
+    forge_service: MemoryService,
+) -> None:
+    draft_res = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Initial draft auth note",
+            raw_content="Draft content",
+            project="auth-svc",
+            technologies=["Python"],
+        ),
+        status=MemoryStatus.DRAFT.value,
+    )
+    did = draft_res.hydrated.memory.id
+    assert forge_service.search("Initial draft auth") == []
+
+    # Updating a draft must redact secrets AND still NOT index into FTS5/vec
+    upd = forge_service.update_memory(
+        did,
+        ParsedMemoryDraft(
+            title="Updated draft auth note",
+            raw_content="Token sk-proj-secretvalue1234567890123456 leaked",
+            project="auth-svc",
+            technologies=["FastAPI"],
+            evidence=[parse_evidence_spec("commit:1234567", "auth-svc")],
+        ),
+    )
+    assert upd.redacted_counts.get("API_KEY") == 1
+    assert "[REDACTED:API_KEY]" in upd.hydrated.memory.raw_content
+    assert forge_service.search("Updated draft auth") == []
+
+    # Confirm makes it searchable
+    confirmed = forge_service.confirm_draft(did)
+    emb_id_before = confirmed.memory.embedding_id
+    assert emb_id_before is not None
+    assert len(forge_service.search("Updated draft auth")) == 1
+
+    # Updating metadata/evidence without changing normalized text/hash preserves embedding_id
+    upd2 = forge_service.update_memory(
+        did,
+        ParsedMemoryDraft(
+            title="Updated draft auth note",
+            raw_content=confirmed.memory.raw_content,
+            project="auth-svc",
+            outcome=Outcome.SOLVED.value,
+            technologies=["FastAPI"],
+            evidence=[
+                parse_evidence_spec("commit:1234567", "auth-svc"),
+                parse_evidence_spec("pr:#99", "auth-svc"),
+            ],
+        ),
+    )
+    assert upd2.hydrated.memory.embedding_id == emb_id_before
+    assert len(upd2.hydrated.artifacts) == 2
