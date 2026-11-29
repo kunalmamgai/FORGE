@@ -82,3 +82,42 @@ def test_cli_daily_workflow(tmp_path: Path) -> None:
     res_stats = runner.invoke(app, [*base_args, "stats"])
     assert res_stats.exit_code == 0, res_stats.output
     assert "100.0%" in res_stats.output
+
+
+def test_eval_harness_computes_hit_at_5_and_mrr(
+    forge_service: MemoryService, tmp_path: Path
+) -> None:
+    m1 = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="PostgreSQL deadlock during batch upsert",
+            raw_content="Sorted row keys before transaction upsert to remove lock cycle.",
+            project="billing-api",
+            evidence=[parse_evidence_spec("commit:aa11bb2", "billing-api")],
+        )
+    ).hydrated.memory.id
+    m2 = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="React hydration mismatch on timezone formatting",
+            raw_content="Rendered timestamps in UTC consistently on server and client.",
+            project="web-app",
+            evidence=[parse_evidence_spec("pr:#88", "web-app")],
+        )
+    ).hydrated.memory.id
+
+    eval_path = tmp_path / "eval.json"
+    eval_path.write_text(
+        json.dumps(
+            [
+                {"query": "Postgres deadlock batch upsert", "expected_memory_ids": [m1]},
+                {"query": "React hydration timezone mismatch", "expected_memory_ids": [m2]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    report = run_eval_file(forge_service.retriever, eval_path)
+    assert report.total_cases == 2
+    assert report.hit_at_5 == 1.0
+    assert report.hit_at_10 == 1.0
+    assert report.mrr == 1.0
+    assert report.evidence_rate == 1.0
