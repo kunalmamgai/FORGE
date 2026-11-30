@@ -98,3 +98,45 @@ def test_update_memory_redacts_keeps_drafts_unindexed_and_skips_unchanged_reembe
     )
     assert upd2.hydrated.memory.embedding_id == emb_id_before
     assert len(upd2.hydrated.artifacts) == 2
+
+
+def test_soft_delete_and_hard_delete_cascade(forge_service: MemoryService) -> None:
+    m1 = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Old cache approach",
+            raw_content="Used in-memory dict cache.",
+            project="api",
+            technologies=["Python"],
+            evidence=[parse_evidence_spec("commit:aa00112", "api")],
+        )
+    ).hydrated.memory.id
+    m2 = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="New Redis cache approach",
+            raw_content="Switched to Redis.",
+            project="api",
+        )
+    ).hydrated.memory.id
+    forge_service.link_memories(m2, m1, MemoryLinkType.SUPERSEDES.value)
+    forge_service.record_review(m1, 4)
+
+    # Soft delete hides m1 from search, get_memory, timeline, and stats, but preserves row
+    forge_service.delete_memory(m1, hard=False)
+    assert forge_service.get_memory(m1) is None
+    assert m1 not in {h.memory.id for h in forge_service.search("Old cache approach")}
+    assert m1 not in {h.memory.id for h in forge_service.search("in-memory dict")}
+    assert forge_service.search("in-memory dict", mode="fts") == []
+    with Session(forge_service.db.engine) as sess:
+        row = sess.get(Memory, m1)
+        assert row is not None
+        assert row.deleted_at is not None
+        assert row.status == MemoryStatus.ARCHIVED.value
+
+    # Hard delete removes row and triggers SQLite ON DELETE CASCADE on all child tables
+    forge_service.delete_memory(m1, hard=True)
+    with Session(forge_service.db.engine) as sess:
+        assert sess.get(Memory, m1) is None
+        assert sess.exec(select(MemoryArtifact).where(MemoryArtifact.memory_id == m1)).all() == []
+        assert sess.exec(select(MemoryEntity).where(MemoryEntity.memory_id == m1)).all() == []
+        assert sess.exec(select(MemoryEmbedding).where(MemoryEmbedding.memory_id == m1)).all() == []
+        assert sess.exec(select(MemoryLink).where(MemoryLink.target_id == m1)).all() == []
