@@ -140,3 +140,70 @@ def test_soft_delete_and_hard_delete_cascade(forge_service: MemoryService) -> No
         assert sess.exec(select(MemoryEntity).where(MemoryEntity.memory_id == m1)).all() == []
         assert sess.exec(select(MemoryEmbedding).where(MemoryEmbedding.memory_id == m1)).all() == []
         assert sess.exec(select(MemoryLink).where(MemoryLink.target_id == m1)).all() == []
+
+
+def test_links_cycle_detection_and_superseded_demotion(forge_service: MemoryService) -> None:
+    now = datetime.now(UTC)
+    m_a = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Auth v1: store JWT in localStorage",
+            raw_content="Auth v1 JWT storage decision.",
+            memory_type=MemoryType.DECISION.value,
+            project="auth",
+            occurred_at=now - timedelta(days=40),
+            evidence=[parse_evidence_spec("commit:1111111", "auth")],
+        )
+    ).hydrated.memory.id
+    m_b = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Auth v2: store JWT in httpOnly cookie",
+            raw_content="Auth v2 JWT storage decision.",
+            memory_type=MemoryType.DECISION.value,
+            project="auth",
+            occurred_at=now - timedelta(days=10),
+            evidence=[parse_evidence_spec("commit:2222222", "auth")],
+        )
+    ).hydrated.memory.id
+    m_c = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Auth v3: JWT rotation with httpOnly cookie",
+            raw_content="Auth v3 JWT storage decision.",
+            memory_type=MemoryType.DECISION.value,
+            project="auth",
+            occurred_at=now - timedelta(days=1),
+            evidence=[parse_evidence_spec("commit:3333333", "auth")],
+        )
+    ).hydrated.memory.id
+
+    forge_service.link_memories(m_b, m_a, MemoryLinkType.SUPERSEDES.value)
+    forge_service.link_memories(m_c, m_b, MemoryLinkType.SUPERSEDES.value)
+
+    # Transitive cycle A -> C -> B -> A must be rejected
+    with pytest.raises(ValueError, match="transitive supersedes cycle"):
+        forge_service.link_memories(m_a, m_c, MemoryLinkType.SUPERSEDES.value)
+
+    hits = forge_service.search("JWT storage decision", limit=5)
+    assert hits[0].memory.id == m_c
+    assert hits[0].superseded_by == []
+    a_hit = next(h for h in hits if h.memory.id == m_a)
+    assert a_hit.superseded_by == [m_b]
+    assert (
+        a_hit.breakdown.superseded_penalty == forge_service.config.retrieval.superseded_multiplier
+    )
+
+    ask_resp = forge_service.ask("Which JWT storage decision should I use?")
+    assert f"[SUPERSEDED BY {m_b}]" in ask_resp.answer
+
+    # Time window filters (since=15d excludes m_a at 40d)
+    recent_hits = forge_service.search(
+        "JWT storage decision",
+        filters=SearchFilters(since=parse_time_filter("15d")),
+    )
+    assert m_a not in {h.memory.id for h in recent_hits}
+    assert m_c in {h.memory.id for h in recent_hits}
+
+    # Unlink restores non-superseded status
+    forge_service.unlink_memories(m_b, m_a, MemoryLinkType.SUPERSEDES.value)
+    hydrated_a = forge_service.get_memory(m_a)
+    assert hydrated_a is not None
+    assert hydrated_a.superseded_by == []
