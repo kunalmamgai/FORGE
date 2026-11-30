@@ -207,3 +207,75 @@ def test_links_cycle_detection_and_superseded_demotion(forge_service: MemoryServ
     hydrated_a = forge_service.get_memory(m_a)
     assert hydrated_a is not None
     assert hydrated_a.superseded_by == []
+
+
+def test_cli_edit_noop_and_lifecycle_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_dir = tmp_path / ".forge_life"
+    db_path = home_dir / "forge.db"
+    base = ["--home", str(home_dir), "--db", str(db_path)]
+
+    assert runner.invoke(app, [*base, "init"]).exit_code == 0
+    cfg_file = home_dir / "config.toml"
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
+        encoding="utf-8",
+    )
+
+    res1 = runner.invoke(
+        app,
+        [*base, "add", "First cache note", "--title", "Old cache", "--project", "app"],
+    )
+    assert res1.exit_code == 0
+    res2 = runner.invoke(
+        app,
+        [*base, "add", "Second cache note", "--title", "New cache", "--project", "app"],
+    )
+    assert res2.exit_code == 0
+
+    listed = json.loads(runner.invoke(app, [*base, "search", "cache", "--json"]).output)
+    ids_by_title = {item["title"]: item["id"] for item in listed}
+    old_id = ids_by_title["Old cache"]
+    new_id = ids_by_title["New cache"]
+
+    # No-op edit (returning identical text) must NOT bump updated_at
+    from forge.config import load_config
+
+    svc_check = MemoryService(load_config(home_dir=home_dir, db_path=db_path))
+    before_item = svc_check.get_memory(old_id)
+    assert before_item is not None
+    before_updated = before_item.memory.updated_at
+
+    monkeypatch.setattr("click.edit", lambda text, extension=".md": text)
+    edit_noop = runner.invoke(app, [*base, "edit", old_id])
+    assert edit_noop.exit_code == 0
+    assert "No changes made" in edit_noop.output
+    after_noop = svc_check.get_memory(old_id)
+    assert after_noop is not None
+    assert after_noop.memory.updated_at == before_updated
+
+    # Actual edit updates title
+    monkeypatch.setattr(
+        "click.edit",
+        lambda text, extension=".md": text.replace("Old cache", "Old cache revised"),
+    )
+    edit_real = runner.invoke(app, [*base, "edit", old_id])
+    assert edit_real.exit_code == 0
+    assert "Updated memory" in edit_real.output
+
+    # Link -> show -> search --explain -> unlink -> soft delete
+    assert (
+        runner.invoke(app, [*base, "link", new_id, old_id, "--type", "supersedes"]).exit_code == 0
+    )
+    show_out = runner.invoke(app, [*base, "show", old_id]).output
+    assert f"Superseded by: {new_id}" in show_out
+
+    search_out = runner.invoke(app, [*base, "search", "cache", "--explain", "--since", "7d"]).output
+    assert "SUPERSEDED" in search_out
+
+    assert (
+        runner.invoke(app, [*base, "unlink", new_id, old_id, "--type", "supersedes"]).exit_code == 0
+    )
+    assert runner.invoke(app, [*base, "delete", old_id]).exit_code == 0
+    assert runner.invoke(app, [*base, "show", old_id]).exit_code == 1
