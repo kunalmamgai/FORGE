@@ -75,3 +75,58 @@ def test_hook_install_preserves_existing_and_uses_posix_hardening(tmp_path: Path
     install_git_hook(repo)
     uninstall_git_hook(repo)
     assert not hook_path.exists()
+
+
+def test_cli_hook_install_and_non_blocking_git_commit_execution(tmp_path: Path) -> None:
+    repo = tmp_path / "hooked-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Kunal Dev")
+    _git(repo, "config", "user.email", "kunal@example.com")
+
+    home = tmp_path / ".forge_home"
+    db = home / "forge.db"
+    assert runner.invoke(app, ["--home", str(home), "--db", str(db), "init"]).exit_code == 0
+    cfg_file = home / "config.toml"
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
+        encoding="utf-8",
+    )
+
+    inst = runner.invoke(
+        app,
+        ["--home", str(home), "--db", str(db), "hook", "install", str(repo), "--project", "hooked"],
+    )
+    assert inst.exit_code == 0, inst.output
+
+    # Create a stale lockfile (>60s old) to verify stale-lock recovery works on real commit
+    lock_file = repo / ".git" / "forge-hook.lock"
+    lock_file.write_text("999999\n", encoding="utf-8")
+    stale_time = time.time() - 120
+    os.utime(lock_file, (stale_time, stale_time))
+
+    (repo / "main.py").write_text("print('hook test')\n", encoding="utf-8")
+    _git(repo, "add", "main.py")
+
+    t0 = time.perf_counter()
+    _git(repo, "commit", "-m", "feat: add main entrypoint via hook")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0  # Non-blocking background execution
+
+    # Wait briefly for background process when running in an environment with sh/git-bash
+    if shutil.which("git"):
+        deadline = time.time() + 10.0
+        found = False
+        while time.time() < deadline:
+            res = runner.invoke(
+                app,
+                ["--home", str(home), "--db", str(db), "search", "main entrypoint", "--json"],
+            )
+            if res.exit_code == 0 and "main entrypoint" in res.output:
+                found = True
+                break
+            time.sleep(0.25)
+        assert found, "Background post-commit hook did not ingest commit within 10s"
+
+    uninst = runner.invoke(app, ["hook", "uninstall", str(repo)])
+    assert uninst.exit_code == 0
