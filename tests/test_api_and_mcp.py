@@ -151,3 +151,65 @@ def test_fastapi_dashboard_csrf_guard_and_endpoints(forge_service: MemoryService
     del_res = client.request("DELETE", f"/memories/{ids['draft']}", json={})
     assert del_res.status_code == 200
     assert client.get(f"/memories/{ids['draft']}").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_tools_and_visibility_enforcement(forge_service: MemoryService) -> None:
+    ids = _seed_for_interfaces(forge_service)
+    mcp = create_mcp_server(service=forge_service)
+
+    tools = await mcp.list_tools()
+    tool_map = {t.name: t for t in tools}
+    assert set(tool_map) == {
+        "search_memories",
+        "get_memory",
+        "get_project_timeline",
+        "get_skill_profile",
+        "find_related_failures",
+        "propose_memory",
+    }
+    for name, tool in tool_map.items():
+        assert tool.annotations is not None
+        assert tool.annotations.destructive_hint is False
+        if name == "propose_memory":
+            assert tool.annotations.read_only_hint is False
+        else:
+            assert tool.annotations.read_only_hint is True
+
+    def _decode(res: object) -> dict:
+        structured = getattr(res, "structured_content", None)
+        if isinstance(structured, dict):
+            return structured
+        content = getattr(res, "content", None)
+        if content:
+            return json.loads(content[0].text)
+        raise AssertionError(f"Unexpected MCP call_tool result: {res!r}")
+
+    search_payload = _decode(await mcp.call_tool("search_memories", {"query": "JWT refresh"}))
+    returned_ids = {m["id"] for m in search_payload["memories"]}
+    assert ids["public"] in returned_ids
+    assert ids["private"] not in returned_ids
+    assert ids["sensitive"] not in returned_ids
+    assert ids["draft"] not in returned_ids
+    assert search_payload["memories"][0]["citations"]
+
+    for restricted_key in ("private", "sensitive", "draft"):
+        blocked = _decode(await mcp.call_tool("get_memory", {"memory_id": ids[restricted_key]}))
+        assert blocked["found"] is False
+
+    allowed = _decode(await mcp.call_tool("get_memory", {"memory_id": ids["public"]}))
+    assert allowed["found"] is True
+    assert allowed["memory"]["id"] == ids["public"]
+
+    timeline_payload = _decode(
+        await mcp.call_tool("get_project_timeline", {"project": "realtime-dashboard"})
+    )
+    assert {m["id"] for m in timeline_payload["timeline"]} == {ids["public"]}
+
+    skills_payload = _decode(await mcp.call_tool("get_skill_profile", {"skill": "FastAPI"}))
+    assert skills_payload["count"] == 1
+    assert skills_payload["skills"][0]["failure_count"] == 1
+
+    failures_payload = _decode(await mcp.call_tool("find_related_failures", {"topic": "JWT"}))
+    assert failures_payload["count"] >= 1
+    assert failures_payload["failures"][0]["id"] == ids["public"]
