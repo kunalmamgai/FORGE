@@ -1,109 +1,74 @@
-# Forge
+# Forge (`forge-memory`)
 
-A local-first, privacy-preserving engineering memory system that turns commits, bug fixes, architecture decisions, and learning notes into an evidence-linked knowledge graph—exposed via CLI, localhost FastAPI + Web UI, and an MCP stdio server.
+**A local-first, privacy-preserving engineering evidence graph.** Forge turns your commits, bug fixes, architecture decisions, learning notes, DSA attempts, and interview reflections into a single queryable SQLite knowledge graph—with every insight linked to verifiable source artifacts (commit SHAs, PRs, files, URLs) and exposed over a CLI, localhost web dashboard + HTTP API, and MCP `stdio` server.
 
-## Quickstart
+---
 
+## Documentation Guide
+
+| Guide | What You'll Learn |
+| :--- | :--- |
+| [**1. Overview & Core Concepts**](docs/01-overview-and-concepts.md) | Why Forge beats ordinary note/RAG apps, daily scenarios, evidence graph schema, `SecretRedactor` + draft safety model, and the hybrid FTS5 + vector retrieval pipeline. |
+| [**2. Quickstart & Configuration**](docs/02-quickstart-and-config.md) | Windows, macOS, and Linux installation, `forge init`, full `~/.forge/config.toml` schema, `FORGE_*` env vars, and choosing offline/local/cloud embeddings & LLMs. |
+| [**3. Workflows, CLI & Git Hooks**](docs/03-workflows-cli-and-hooks.md) | Daily capture (`forge add`, `$EDITOR`), git history backfill (`--from-git`), non-blocking `post-commit` hooks, time-filtered search/ask/timeline, lifecycle (`edit`, `link`, `delete`), and backups/evals. |
+| [**4. MCP & Local HTTP API**](docs/04-mcp-and-api-reference.md) | Claude Desktop & Cursor MCP JSON configs, all 6 MCP tools (`propose_memory` draft safety), localhost dashboard (`http://127.0.0.1:8765/`), and all 18 REST endpoints. |
+| [**5. Architecture & Extending**](docs/05-architecture-and-extending.md) | Module code map, SQLite/FTS5/`sqlite-vec` transaction & migration patterns, adding custom providers or importers, and offline testing (`pytest` / `ruff`). |
+| [**6. Troubleshooting & FAQ**](docs/06-troubleshooting.md) | Offline setup (`provider = "none"`), reindexing dimensions, Windows Git Bash hooks, `$EDITOR --wait`, HTTP `415` JSON guards, and cycle checks. |
+
+---
+
+## 60-Second Quickstart
+
+**Windows (PowerShell):**
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
-# Initialize local ~/.forge/forge.db and ~/.forge/config.toml
 forge init
-
-# Quick memory capture with evidence citations
 forge add "Client closed socket on JWT refresh causing reconnect storm." `
   --title "WebSocket reconnect storm after auth token refresh" `
-  --type bug `
-  --project realtime-dashboard `
-  --tech FastAPI,WebSocket,React,JWT `
+  --type bug --project realtime-dashboard --tech FastAPI,WebSocket,JWT `
   --evidence commit:3f8a2c1 --evidence pr:#42 `
   --fix "Added exponential backoff and a single refresh mutex" `
   --lesson "Treat authentication refresh as a distributed-systems event, not a frontend detail" `
   --outcome solved
-
-# Or open $EDITOR with a structured YAML-frontmatter template
-forge add
-
-# Ingest recent git history (skips merge/noise commits, redacts secrets, deduplicates)
-forge add --from-git . --project my-repo --limit 50
 ```
 
-## Memory Lifecycle & Time Filters (v0.2.0)
+**macOS & Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
 
-```powershell
-# Edit an existing memory in $EDITOR (re-redacts and updates FTS/vector if changed)
-forge edit <memory_id>
+forge init
+forge add "Client closed socket on JWT refresh causing reconnect storm." \
+  --title "WebSocket reconnect storm after auth token refresh" \
+  --type bug --project realtime-dashboard --tech FastAPI,WebSocket,JWT \
+  --evidence commit:3f8a2c1 --evidence pr:#42 \
+  --fix "Added exponential backoff and a single refresh mutex" \
+  --lesson "Treat authentication refresh as a distributed-systems event, not a frontend detail" \
+  --outcome solved
+```
 
-# Soft-delete (archive) or permanently delete (--hard)
-forge delete <memory_id>
-forge delete <memory_id> --hard
+Explore what you saved right away:
 
-# Link decisions/bugs (prevents transitive supersedes cycles)
-forge link <newer_id> <older_id> --type supersedes --note "Replaced localStorage with httpOnly cookies"
-forge unlink <newer_id> <older_id> --type supersedes
-
-# Hybrid search, ask, and timeline with ISO or relative time windows (7d, 30d, 6m)
-forge search "websocket reconnect bug" --since 30d --explain
-forge ask "What did I learn about auth?" --since 6m
-forge timeline realtime-dashboard --since 2026-01-01 --until 2026-12-31
+```bash
+forge search "websocket reconnect" --since 30d --explain
+forge ask "What did I learn about auth?"
+forge timeline realtime-dashboard
 forge skills --weak
+forge serve    # Opens dashboard at http://127.0.0.1:8765/
+forge mcp      # Starts MCP stdio server for Claude Desktop / Cursor
 ```
 
-## Zero-Friction Git Post-Commit Hook
+---
 
-Install a non-blocking `post-commit` hook that automatically runs `forge add --from-git <repo> --limit 1` in the background (with stream redirection and a 60s stale-lock guard):
+## Key Architecture Highlights
 
-```powershell
-forge hook install . --project my-repo
-forge hook uninstall .
-```
+- **Pre-persistence privacy:** `SecretRedactor` masks API keys, tokens, DB passwords, RFC1918 URLs, and PII before anything hits SQLite, while preserving git SHAs and `localhost` URLs.
+- **Human-in-the-loop AI capture:** MCP `propose_memory` saves strictly as `status="draft"` (hidden from search and read tools) until you run `forge confirm <id>` or approve in the dashboard.
+- **Loopback & CSRF hardened:** `forge serve` binds to `127.0.0.1` without wildcard CORS and requires `Content-Type: application/json` on every `POST`, `PUT`, `PATCH`, and `DELETE` route.
+- **Zero-lock-in portable storage:** All data lives in `~/.forge/forge.db` (SQLite + WAL + FTS5 + `sqlite-vec`) with lossless YAML-frontmatter Markdown and JSON export/import (`forge export`).
 
-Existing user hooks in `.git/hooks/post-commit` are preserved on both install and uninstall.
-
-## MCP Integration (Claude Desktop / Cursor)
-
-Forge exposes 5 read-only retrieval tools plus a draft-only `propose_memory` tool over `stdio`:
-- `search_memories`
-- `get_memory`
-- `get_project_timeline`
-- `get_skill_profile`
-- `find_related_failures`
-- `propose_memory` — saves AI-proposed memories strictly as `status="draft"` after `SecretRedactor` and `content_hash` deduplication; drafts remain hidden until confirmed via `forge confirm <id>` or the local dashboard.
-
-Example client config:
-```json
-{
-  "mcpServers": {
-    "forge": {
-      "command": "C:\\Users\\Kunal\\OneDrive\\Desktop\\Long Project\\.venv\\Scripts\\forge.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-## Local Web Dashboard & API
-
-```powershell
-# Start localhost-only FastAPI server + zero-CDN Web Dashboard at http://127.0.0.1:8765/
-forge serve
-```
-
-Views available at `http://127.0.0.1:8765/`:
-- **Search & Ask** with project, type, visibility, and time-window filters
-- **Drafts Queue** with one-click Confirm / Reject / Edit for MCP-proposed drafts
-- **Project Timeline & Weak Skills**
-
-Mutating API routes strictly require `Content-Type: application/json` and do not enable wildcard CORS.
-
-## Backup, Reindexing & Evaluation
-
-```powershell
-forge export --format markdown --out .\memories-backup
-forge export --format json --out .\forge-backup.json
-forge reindex
-forge stats
-forge eval .\eval_questions.json
-```
+See [CONTRIBUTING / Architecture & Extending Forge](docs/05-architecture-and-extending.md) for development and offline test verification (`ruff check src tests` and `pytest -v`).
