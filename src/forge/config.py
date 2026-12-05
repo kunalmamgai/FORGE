@@ -49,6 +49,15 @@ class RetrievalConfig(BaseModel):
     recency_half_life_days: float = 90.0
     importance_weight: float = 0.15
     superseded_multiplier: float = 0.5
+    type_multipliers: dict[str, float] = Field(
+        default_factory=lambda: {
+            "decision": 1.25,
+            "bug": 1.20,
+            "learning": 1.10,
+            "note": 1.00,
+            "commit": 0.60,
+        }
+    )
 
 
 class RedactionConfig(BaseModel):
