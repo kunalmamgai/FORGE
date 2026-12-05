@@ -273,7 +273,7 @@ def search(
     limit: int = typer.Option(10, "--limit", "-k", min=1, max=50),
     mode: str = typer.Option("hybrid", "--mode", help="hybrid|fts|vector"),
     explain: bool = typer.Option(
-        False, "--explain", help="Show FTS/vector/recency/superseded score breakdown."
+        False, "--explain", help="Show FTS/vector/recency/type/superseded score breakdown."
     ),
     include_sensitive: bool = typer.Option(False, "--include-sensitive"),
     as_json: bool = typer.Option(False, "--json"),
@@ -343,7 +343,8 @@ def search(
             sup_info = f" sup={bd.superseded_penalty}" if bd.superseded_by else ""
             desc += (
                 f"\n[blue]fts={bd.fts_score}(#{bd.fts_rank}) vec={bd.vec_score}(#{bd.vec_rank}) "
-                f"rec={bd.recency_score} imp={bd.importance_score}{sup_info}[/blue]"
+                f"rec={bd.recency_score} imp={bd.importance_score} "
+                f"type={bd.type_multiplier}{sup_info}[/blue]"
             )
         table.add_row(
             m.id,
