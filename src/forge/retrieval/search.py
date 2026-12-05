@@ -134,6 +134,7 @@ class ScoreBreakdown:
     recency_score: float = 0.0
     importance_score: float = 0.0
     rerank_score: float | None = None
+    type_multiplier: float = 1.0
     superseded_penalty: float = 1.0
     superseded_by: list[str] = field(default_factory=list)
     final_score: float = 0.0
@@ -259,7 +260,8 @@ class HybridRetriever:
             )
             superseding_ids = superseded_map.get(mid, [])
             penalty = self.config.superseded_multiplier if superseding_ids else 1.0
-            total = base_total * penalty
+            type_mult = float(self.config.type_multipliers.get(mem.type, 1.0))
+            total = base_total * penalty * type_mult
             breakdown = ScoreBreakdown(
                 fts_rank=f_rank,
                 vec_rank=v_rank,
@@ -267,6 +269,7 @@ class HybridRetriever:
                 vec_score=round(v_score, 4),
                 recency_score=round(recency_score, 4),
                 importance_score=round(importance_score, 4),
+                type_multiplier=round(type_mult, 4),
                 superseded_penalty=penalty,
                 superseded_by=superseding_ids,
                 final_score=round(total, 4),
