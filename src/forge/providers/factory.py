@@ -47,7 +47,11 @@ def build_llm_provider(config: ForgeConfig) -> LLMProvider:
     if cfg.provider == "none":
         return NoLLMProvider()
     if cfg.provider == "ollama":
-        return OllamaLLMProvider(model_name=cfg.model, base_url=cfg.ollama_base_url)
+        return OllamaLLMProvider(
+            model_name=cfg.model,
+            base_url=cfg.ollama_base_url,
+            think=cfg.ollama_think,
+        )
     if cfg.provider == "openai":
         return OpenAICompatibleLLMProvider(
             model_name=cfg.model,

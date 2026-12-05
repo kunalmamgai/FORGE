@@ -34,6 +34,7 @@ class LLMConfig(BaseModel):
     extraction_prompt_version: str = "extract_v1"
     allow_cloud_llm: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_think: bool = False
     openai_base_url: str = "https://api.openai.com/v1"
     api_key_env: str = ""
 

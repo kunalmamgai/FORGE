@@ -30,25 +30,47 @@ class OllamaLLMProvider:
         self,
         model_name: str = "llama3.1",
         base_url: str = "http://127.0.0.1:11434",
-        timeout: float = 60.0,
+        timeout: float = 120.0,
+        think: bool = False,
     ) -> None:
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.think = think
+        self._include_think = True
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
+        payload: dict = {
+            "model": self.model_name,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if self._include_think:
+            payload["think"] = self.think
+
         resp = httpx.post(
             f"{self.base_url}/api/chat",
-            json={
-                "model": self.model_name,
-                "stream": False,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
+            json=payload,
             timeout=self.timeout,
         )
+        # Older or non-thinking Ollama models return HTTP 400 if `think` is provided
+        if (
+            resp.status_code == 400
+            and self._include_think
+            and not self.think
+            and "think" in resp.text.lower()
+        ):
+            self._include_think = False
+            payload.pop("think", None)
+            resp = httpx.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                timeout=self.timeout,
+            )
+
         resp.raise_for_status()
         data = resp.json()
         return str(data.get("message", {}).get("content", "")).strip()
