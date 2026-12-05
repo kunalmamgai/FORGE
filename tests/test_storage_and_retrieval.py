@@ -9,7 +9,8 @@ from tests.conftest import DeterministicHashEmbedder
 
 from forge.db.models import EntityLinkStatus, MemoryStatus, MemoryType, Outcome, Visibility
 from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
-from forge.providers.llm import OpenAICompatibleLLMProvider
+from forge.providers.factory import build_llm_provider
+from forge.providers.llm import OllamaLLMProvider, OpenAICompatibleLLMProvider
 from forge.retrieval.search import SearchFilters
 from forge.services.memory_service import MemoryService
 
@@ -154,3 +155,43 @@ def test_cloud_llm_requires_explicit_consent(
 
     with pytest.raises(PermissionError, match="allow_cloud_llm"):
         forge_service.ask("Summarize my auth bugs")
+
+
+def test_ollama_llm_provider_defaults_think_false_and_falls_back(
+    forge_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict | None = None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}: {self.text}")
+
+        def json(self) -> dict:
+            return self._payload
+
+    def _fake_post(_url: str, json: dict, timeout: float) -> _FakeResp:  # noqa: A002
+        calls.append(dict(json))
+        if "think" in json:
+            return _FakeResp(400, text="model does not support think")
+        return _FakeResp(200, payload={"message": {"content": "Grounded answer"}})
+
+    monkeypatch.setattr("forge.providers.llm.httpx.post", _fake_post)
+
+    forge_config.llm.provider = "ollama"
+    forge_config.llm.model = "llama3.1"
+    provider = build_llm_provider(forge_config)
+    assert isinstance(provider, OllamaLLMProvider)
+    assert provider.think is False
+
+    # First call sends think=False, retries without think on 400, and caches capability
+    out1 = provider.generate("sys", "usr")
+    out2 = provider.generate("sys", "usr")
+    assert out1 == "Grounded answer"
+    assert out2 == "Grounded answer"
+    assert [("think" in c) for c in calls] == [True, False, False]
