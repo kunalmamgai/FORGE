@@ -84,6 +84,7 @@ model = "llama3.1"                     # Update when changing provider
 extraction_prompt_version = "extract_v1"
 allow_cloud_llm = false                # Must be true to call openai/anthropic/gemini
 ollama_base_url = "http://127.0.0.1:11434"
+ollama_think = false                   # Disable slow hidden thinking on reasoning models (e.g. qwen3.5); auto-falls back on older models
 openai_base_url = "https://api.openai.com/v1"
 api_key_env = ""                       # Empty -> OPENAI_API_KEY | ANTHROPIC_API_KEY | GEMINI_API_KEY
 
@@ -180,17 +181,18 @@ By default, `llm.provider = "none"`. Forge operates completely locally using det
 
 ### Option A: Local Synthesis with Ollama (Private + Offline)
 
-1. Pull a model and ensure Ollama is running: `ollama pull llama3.1`.
+1. Pull a model and ensure Ollama is running (for example `ollama pull qwen3.5:4b` or `ollama pull llama3.1`).
 2. Update `~/.forge/config.toml`:
 
 ```toml
 [llm]
 provider = "ollama"
-model = "llama3.1"
+model = "qwen3.5:4b"
 ollama_base_url = "http://127.0.0.1:11434"
+ollama_think = false
 ```
 
-Because `OllamaLLMProvider.is_cloud` is `False`, local `shareable` and `private` memories can both be used in `forge ask` without sending anything off your machine.
+`ollama_think = false` (the default) keeps reasoning models such as `qwen3.5:4b` fast on CPU/local GPUs by disabling long hidden reasoning traces, while automatically retrying without `think` on non-thinking models (`llama3.1`). Because `OllamaLLMProvider.is_cloud` is `False`, local `shareable` and `private` memories can both be used in `forge ask` without sending anything off your machine.
 
 ### Option B: Opt-In Cloud LLM (`openai`, `anthropic`, `gemini`)
 
