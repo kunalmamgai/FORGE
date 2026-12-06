@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, or_, select
 
 from forge.config import ForgeConfig
@@ -222,13 +223,22 @@ class MemoryService:
 
         if deduplicate:
             with Session(self.db.engine) as sess:
-                existing = sess.exec(
-                    select(Memory).where(
-                        Memory.content_hash == c_hash,
-                        Memory.status != MemoryStatus.ARCHIVED.value,
-                        Memory.deleted_at.is_(None),
-                    )
-                ).first()
+                existing = None
+                if draft.source_key:
+                    existing = sess.exec(
+                        select(Memory).where(
+                            Memory.source_key == draft.source_key,
+                            Memory.deleted_at.is_(None),
+                        )
+                    ).first()
+                if existing is None:
+                    existing = sess.exec(
+                        select(Memory).where(
+                            Memory.content_hash == c_hash,
+                            Memory.status != MemoryStatus.ARCHIVED.value,
+                            Memory.deleted_at.is_(None),
+                        )
+                    ).first()
                 if existing is not None:
                     hydrated = self.get_memory(existing.id)
                     assert hydrated is not None
@@ -242,42 +252,62 @@ class MemoryService:
         if occurred_at.tzinfo is None:
             occurred_at = occurred_at.replace(tzinfo=UTC)
 
-        with self.db.session() as sess:
-            mem = Memory(
-                type=draft.memory_type,
-                title=title,
-                project=draft.project.strip() if draft.project else None,
-                raw_content=raw_content,
-                normalized_text=normalized,
-                summary=summary,
-                what_happened=what_happened,
-                fix=fix,
-                lesson=lesson,
-                outcome=draft.outcome,
-                difficulty=draft.difficulty,
-                occurred_at=occurred_at,
-                source_type=draft.source_type,
-                source_uri=draft.source_uri,
-                content_hash=c_hash,
-                confidence=draft.confidence,
-                importance=draft.importance,
-                status=status,
-                visibility=draft.visibility,
-            )
-            mem.set_tags(draft.tags)
-            sess.add(mem)
-            sess.flush()
+        try:
+            with self.db.session() as sess:
+                mem = Memory(
+                    type=draft.memory_type,
+                    title=title,
+                    project=draft.project.strip() if draft.project else None,
+                    raw_content=raw_content,
+                    normalized_text=normalized,
+                    summary=summary,
+                    what_happened=what_happened,
+                    fix=fix,
+                    lesson=lesson,
+                    outcome=draft.outcome,
+                    difficulty=draft.difficulty,
+                    occurred_at=occurred_at,
+                    source_type=draft.source_type,
+                    source_uri=draft.source_uri,
+                    source_key=draft.source_key,
+                    content_hash=c_hash,
+                    confidence=draft.confidence,
+                    importance=draft.importance,
+                    status=status,
+                    visibility=draft.visibility,
+                )
+                mem.set_tags(draft.tags)
+                sess.add(mem)
+                sess.flush()
 
-            self._sync_memory_relations(
-                sess,
-                mem=mem,
-                evidence=draft.evidence,
-                technologies=draft.technologies,
-                entity_status=entity_status,
-                entity_source=entity_source,
-                replace=False,
-            )
-            mem_id = mem.id
+                self._sync_memory_relations(
+                    sess,
+                    mem=mem,
+                    evidence=draft.evidence,
+                    technologies=draft.technologies,
+                    entity_status=entity_status,
+                    entity_source=entity_source,
+                    replace=False,
+                )
+                mem_id = mem.id
+        except IntegrityError:
+            if draft.source_key:
+                with Session(self.db.engine) as sess:
+                    existing = sess.exec(
+                        select(Memory).where(
+                            Memory.source_key == draft.source_key,
+                            Memory.deleted_at.is_(None),
+                        )
+                    ).first()
+                    if existing is not None:
+                        hydrated = self.get_memory(existing.id)
+                        assert hydrated is not None
+                        return AddMemoryResult(
+                            hydrated=hydrated,
+                            redacted_counts=red_counts,
+                            deduplicated=True,
+                        )
+            raise
 
         if status == MemoryStatus.APPROVED.value:
             self.db.sync_memory_fts(mem_id)
