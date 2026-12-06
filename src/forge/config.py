@@ -60,6 +60,106 @@ class RetrievalConfig(BaseModel):
     )
 
 
+DEFAULT_ENTITY_ALIASES: dict[str, str] = {
+    "next": "Next.js",
+    "nextjs": "Next.js",
+    "next.js": "Next.js",
+    "postgres": "PostgreSQL",
+    "postgresql": "PostgreSQL",
+    "pg": "PostgreSQL",
+    "ts": "TypeScript",
+    "typescript": "TypeScript",
+    "js": "JavaScript",
+    "javascript": "JavaScript",
+    "node": "Node.js",
+    "nodejs": "Node.js",
+    "node.js": "Node.js",
+    "tailwind": "Tailwind CSS",
+    "tailwindcss": "Tailwind CSS",
+    "tailwind css": "Tailwind CSS",
+    "three": "Three.js",
+    "threejs": "Three.js",
+    "three.js": "Three.js",
+    "react": "React",
+    "reactjs": "React",
+    "gsap": "GSAP",
+    "lenis": "Lenis",
+    "vite": "Vite",
+    "fastapi": "FastAPI",
+    "sqlite": "SQLite",
+    "sqlite3": "SQLite",
+    "razorpay": "Razorpay",
+    "ollama": "Ollama",
+    "docker": "Docker",
+    "python": "Python",
+    "rust": "Rust",
+    "go": "Go",
+    "golang": "Go",
+    "java": "Java",
+    "kotlin": "Kotlin",
+    "cpp": "C++",
+    "c++": "C++",
+    "csharp": "C#",
+    "c#": "C#",
+    "ruby": "Ruby",
+    "sql": "SQL",
+    "shell": "Shell",
+    "bash": "Shell",
+    "powershell": "PowerShell",
+    "yaml": "YAML",
+    "terraform": "Terraform",
+    "github actions": "GitHub Actions",
+    "github-actions": "GitHub Actions",
+    "pydantic": "Pydantic",
+    "sqlalchemy": "SQLAlchemy",
+    "sqlmodel": "SQLModel",
+    "pytest": "pytest",
+    "uvicorn": "Uvicorn",
+    "httpx": "httpx",
+    "typer": "Typer",
+    "ruff": "Ruff",
+    "redis": "Redis",
+    "prisma": "Prisma",
+    "drizzle": "Drizzle ORM",
+    "drizzle-orm": "Drizzle ORM",
+    "vercel": "Vercel",
+}
+
+
+def build_entity_alias_map(custom_aliases: dict[str, str] | None = None) -> dict[str, str]:
+    """Merge built-in entity aliases with case-insensitive user overrides."""
+    merged = dict(DEFAULT_ENTITY_ALIASES)
+    if custom_aliases:
+        for raw_key, raw_val in custom_aliases.items():
+            key = raw_key.strip().lower()
+            val = raw_val.strip()
+            if key and val:
+                merged[key] = val
+    return merged
+
+
+def canonicalize_entity_name(
+    name: str,
+    *,
+    kind: str | None = None,
+    aliases: dict[str, str] | None = None,
+) -> str:
+    """Resolve an entity name through the canonical technology/skill alias table."""
+    cleaned = name.strip()
+    if not cleaned:
+        return ""
+    if kind in {"project", "person", "company"}:
+        return cleaned
+    alias_map = build_entity_alias_map(aliases)
+    return alias_map.get(cleaned.lower(), cleaned)
+
+
+class EntitiesConfig(BaseModel):
+    """Configuration for graph entity canonicalization aliases."""
+
+    aliases: dict[str, str] = Field(default_factory=dict)
+
+
 class RedactionConfig(BaseModel):
     """Configuration for ingestion-time secret and PII redaction."""
 
@@ -117,6 +217,7 @@ class ForgeConfig(BaseModel):
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     redaction: RedactionConfig = Field(default_factory=RedactionConfig)
     git: GitIngestConfig = Field(default_factory=GitIngestConfig)
+    entities: EntitiesConfig = Field(default_factory=EntitiesConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
 
     def resolved_home(self) -> Path:
