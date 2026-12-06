@@ -136,6 +136,7 @@ class Memory(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
     source_type: str = Field(default=SourceType.CLI.value, index=True)
     source_uri: str | None = Field(default=None)
+    source_key: str | None = Field(default=None)
     content_hash: str = Field(index=True)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     importance: float = Field(default=0.5, ge=0.0, le=1.0)

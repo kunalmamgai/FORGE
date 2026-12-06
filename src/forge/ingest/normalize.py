@@ -42,6 +42,7 @@ class ParsedMemoryDraft:
     occurred_at: datetime | None = None
     source_type: str = SourceType.CLI.value
     source_uri: str | None = None
+    source_key: str | None = None
     visibility: str = Visibility.SHAREABLE.value
     confidence: float = 1.0
     importance: float = 0.5
