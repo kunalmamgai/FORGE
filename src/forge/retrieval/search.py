@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 from sqlmodel import Session, select
 
-from forge.config import RetrievalConfig
+from forge.config import RetrievalConfig, canonicalize_entity_name
 from forge.db.engine import DatabaseManager, pack_vector, unpack_vector
 from forge.db.models import (
     Artifact,
@@ -167,11 +167,13 @@ class HybridRetriever:
         embedding_provider: EmbeddingProvider,
         retrieval_config: RetrievalConfig,
         reranker: RerankerProvider | None = None,
+        entity_aliases: dict[str, str] | None = None,
     ) -> None:
         self.db = db
         self.embedding_provider = embedding_provider
         self.config = retrieval_config
         self.reranker = reranker
+        self.entity_aliases = entity_aliases
 
     def search(
         self,
@@ -327,21 +329,28 @@ class HybridRetriever:
             rows = list(sess.exec(stmt).all())
 
             if filters.tech:
-                tech_low = filters.tech.strip().lower()
+                raw_tech_low = filters.tech.strip().lower()
+                canonical_tech = canonicalize_entity_name(
+                    filters.tech,
+                    aliases=self.entity_aliases,
+                ).lower()
+                tech_candidates = list({raw_tech_low, canonical_tech})
                 linked_ids = set(
                     sess.exec(
                         select(MemoryEntity.memory_id)
                         .join(Entity, Entity.id == MemoryEntity.entity_id)
                         .where(
                             MemoryEntity.status == EntityLinkStatus.CONFIRMED.value,
-                            Entity.canonical_name == tech_low,
+                            Entity.canonical_name.in_(tech_candidates),
                         )
                     ).all()
                 )
                 filtered: list[Memory] = []
                 for mem in rows:
-                    in_tags = any(t.lower() == tech_low for t in mem.tags)
-                    if mem.id in linked_ids or in_tags or tech_low in mem.normalized_text.lower():
+                    in_tags = any(t.lower() in tech_candidates for t in mem.tags)
+                    text_low = mem.normalized_text.lower()
+                    in_text = any(tok in text_low for tok in tech_candidates)
+                    if mem.id in linked_ids or in_tags or in_text:
                         filtered.append(mem)
                 return filtered
 

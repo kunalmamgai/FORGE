@@ -14,6 +14,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, create_engine, select
 
+from forge.config import canonicalize_entity_name
 from forge.db.models import (
     Artifact,
     Entity,
@@ -306,15 +307,22 @@ class DatabaseManager:
         return art
 
     @staticmethod
-    def get_or_create_entity(sess: Session, kind: str, name: str) -> Entity:
+    def get_or_create_entity(
+        sess: Session,
+        kind: str,
+        name: str,
+        *,
+        aliases: dict[str, str] | None = None,
+    ) -> Entity:
         """Fetch an existing Entity by `(kind, canonical_name)` or create a new one."""
-        canonical = name.strip().lower()
+        resolved_name = canonicalize_entity_name(name, kind=kind, aliases=aliases)
+        canonical = resolved_name.lower()
         existing = sess.exec(
             select(Entity).where(Entity.kind == kind, Entity.canonical_name == canonical)
         ).first()
         if existing is not None:
             return existing
-        ent = Entity(kind=kind, name=name.strip(), canonical_name=canonical)
+        ent = Entity(kind=kind, name=resolved_name, canonical_name=canonical)
         sess.add(ent)
         sess.flush()
         return ent
