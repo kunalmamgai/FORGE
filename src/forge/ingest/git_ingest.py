@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlmodel import select
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
 
 from forge.config import GitIngestConfig
 from forge.db.engine import DatabaseManager
@@ -136,6 +137,7 @@ def ingest_git_repo(
     root_str = _run_git(repo_path, ["rev-parse", "--show-toplevel"]).strip()
     root_path = Path(root_str).resolve()
     repo_name = (project or root_path.name).strip()
+    norm_repo = repo_name.lower()
 
     log_args = [
         "log",
@@ -165,35 +167,52 @@ def ingest_git_repo(
             uri=root_path.as_uri(),
         )
         proj_entity = db.get_or_create_entity(sess, EntityKind.PROJECT.value, repo_name)
+        repo_art_id = repo_art.id
+        proj_entity_id = proj_entity.id
 
-        for rec in records:
-            summary.scanned_commits += 1
-            header_and_stats = rec.split("\x1f")
-            if len(header_and_stats) < 6:
-                continue
-            sha = header_and_stats[0].strip()
-            author = header_and_stats[1].strip()
-            iso_date = header_and_stats[2].strip()
-            subject = header_and_stats[3].strip()
-            rest = header_and_stats[5]
-            # Body is field 4; field 5 has parents followed by optional newline + numstat lines
-            body = header_and_stats[4].strip()
-            rest_lines = rest.splitlines()
-            parents = rest_lines[0].strip().split() if rest_lines else []
-            numstat_lines = [ln for ln in rest_lines[1:] if ln.strip()]
+    for rec in records:
+        summary.scanned_commits += 1
+        header_and_stats = rec.split("\x1f")
+        if len(header_and_stats) < 6:
+            continue
+        sha = header_and_stats[0].strip()
+        author = header_and_stats[1].strip()
+        iso_date = header_and_stats[2].strip()
+        subject = header_and_stats[3].strip()
+        rest = header_and_stats[5]
+        # Body is field 4; field 5 has parents followed by optional newline + numstat lines
+        body = header_and_stats[4].strip()
+        rest_lines = rest.splitlines()
+        parents = rest_lines[0].strip().split() if rest_lines else []
+        numstat_lines = [ln for ln in rest_lines[1:] if ln.strip()]
 
-            if not include_all and len(parents) > 1:
-                summary.skipped_noise += 1
-                continue
-            if not include_all and _is_noise_commit(subject, noise_res):
-                summary.skipped_noise += 1
+        if not include_all and len(parents) > 1:
+            summary.skipped_noise += 1
+            continue
+        if not include_all and _is_noise_commit(subject, noise_res):
+            summary.skipped_noise += 1
+            continue
+
+        s_key = f"git:{norm_repo}:{sha}"
+
+        # Active source_key first, then fallback to (repo, sha) for pre-v0.2.1 commits
+        with Session(db.engine) as sess:
+            existing_by_key = sess.exec(
+                select(Memory.id).where(
+                    Memory.source_key == s_key,
+                    Memory.deleted_at.is_(None),
+                )
+            ).first()
+            if existing_by_key is not None:
+                summary.skipped_duplicates += 1
                 continue
 
-            # Deduplicate strictly by repo + SHA
             existing_commit = sess.exec(
-                select(Artifact)
-                .join(MemoryArtifact, MemoryArtifact.artifact_id == Artifact.id)
+                select(Memory.id)
+                .join(MemoryArtifact, MemoryArtifact.memory_id == Memory.id)
+                .join(Artifact, Artifact.id == MemoryArtifact.artifact_id)
                 .where(
+                    Memory.deleted_at.is_(None),
                     Artifact.kind == ArtifactKind.COMMIT.value,
                     Artifact.repo == repo_name,
                     Artifact.sha == sha,
@@ -203,131 +222,140 @@ def ingest_git_repo(
                 summary.skipped_duplicates += 1
                 continue
 
-            changed_files: list[str] = []
-            additions = 0
-            deletions = 0
-            for ln in numstat_lines:
-                parts = ln.split("\t")
-                if len(parts) == 3:
-                    add_s, del_s, fpath = parts
-                    if add_s.isdigit():
-                        additions += int(add_s)
-                    if del_s.isdigit():
-                        deletions += int(del_s)
-                    changed_files.append(fpath.strip())
+        changed_files: list[str] = []
+        additions = 0
+        deletions = 0
+        for ln in numstat_lines:
+            parts = ln.split("\t")
+            if len(parts) == 3:
+                add_s, del_s, fpath = parts
+                if add_s.isdigit():
+                    additions += int(add_s)
+                if del_s.isdigit():
+                    deletions += int(del_s)
+                changed_files.append(fpath.strip())
 
-            occurred_at = datetime.fromisoformat(iso_date)
-            if occurred_at.tzinfo is None:
-                occurred_at = occurred_at.replace(tzinfo=UTC)
-            else:
-                occurred_at = occurred_at.astimezone(UTC)
+        occurred_at = datetime.fromisoformat(iso_date)
+        if occurred_at.tzinfo is None:
+            occurred_at = occurred_at.replace(tzinfo=UTC)
+        else:
+            occurred_at = occurred_at.astimezone(UTC)
 
-            subj_red = redactor.redact(subject)
-            body_red = redactor.redact(body)
-            summary.redactions_applied += subj_red.total_redactions + body_red.total_redactions
+        subj_red = redactor.redact(subject)
+        body_red = redactor.redact(body)
+        summary.redactions_applied += subj_red.total_redactions + body_red.total_redactions
 
-            mem_type = MemoryType.COMMIT.value
-            outcome = Outcome.SOLVED.value
-            if _BUG_SUBJECT_RE.match(subj_red.text):
-                mem_type = MemoryType.BUG.value
-            elif _DECISION_SUBJECT_RE.match(subj_red.text):
-                mem_type = MemoryType.DECISION.value
+        mem_type = MemoryType.COMMIT.value
+        outcome = Outcome.SOLVED.value
+        if _BUG_SUBJECT_RE.match(subj_red.text):
+            mem_type = MemoryType.BUG.value
+        elif _DECISION_SUBJECT_RE.match(subj_red.text):
+            mem_type = MemoryType.DECISION.value
 
-            files_preview = ", ".join(changed_files[:15])
-            if len(changed_files) > 15:
-                files_preview += f" (+{len(changed_files) - 15} more)"
+        files_preview = ", ".join(changed_files[:15])
+        if len(changed_files) > 15:
+            files_preview += f" (+{len(changed_files) - 15} more)"
 
-            raw_lines = [f"Commit {sha[:7]} by {author} (+{additions}/-{deletions})"]
-            if body_red.text:
-                raw_lines.append(body_red.text)
-            if files_preview:
-                raw_lines.append(f"Changed files: {files_preview}")
-            raw_content = "\n\n".join(raw_lines)
+        raw_lines = [f"Commit {sha[:7]} by {author} (+{additions}/-{deletions})"]
+        if body_red.text:
+            raw_lines.append(body_red.text)
+        if files_preview:
+            raw_lines.append(f"Changed files: {files_preview}")
+        raw_content = "\n\n".join(raw_lines)
 
-            techs = _detect_technologies(changed_files)
-            normalized = normalize_memory_text(
-                title=subj_red.text,
-                raw_content=raw_content,
-                project=repo_name,
-                summary=subj_red.text,
-                technologies=techs,
-            )
-            c_hash = compute_content_hash(normalized, repo_name)
+        techs = _detect_technologies(changed_files)
+        normalized = normalize_memory_text(
+            title=subj_red.text,
+            raw_content=raw_content,
+            project=repo_name,
+            summary=subj_red.text,
+            technologies=techs,
+        )
+        c_hash = compute_content_hash(normalized, repo_name)
 
-            mem = Memory(
-                type=mem_type,
-                title=subj_red.text,
-                project=repo_name,
-                raw_content=raw_content,
-                normalized_text=normalized,
-                summary=subj_red.text,
-                outcome=outcome,
-                occurred_at=occurred_at,
-                source_type=SourceType.GIT.value,
-                source_uri=f"git://{repo_name}@{sha[:7]}",
-                content_hash=c_hash,
-                confidence=0.95,
-                importance=0.6
-                if mem_type in {MemoryType.BUG.value, MemoryType.DECISION.value}
-                else 0.45,
-                status=MemoryStatus.APPROVED.value,
-                visibility=visibility,
-            )
-            mem.set_tags(["git", *(t.lower() for t in techs)])
-            sess.add(mem)
-            sess.flush()
+        try:
+            with db.session() as sess:
+                mem = Memory(
+                    type=mem_type,
+                    title=subj_red.text,
+                    project=repo_name,
+                    raw_content=raw_content,
+                    normalized_text=normalized,
+                    summary=subj_red.text,
+                    outcome=outcome,
+                    occurred_at=occurred_at,
+                    source_type=SourceType.GIT.value,
+                    source_uri=f"git://{repo_name}@{sha[:7]}",
+                    source_key=s_key,
+                    content_hash=c_hash,
+                    confidence=0.95,
+                    importance=0.6
+                    if mem_type in {MemoryType.BUG.value, MemoryType.DECISION.value}
+                    else 0.45,
+                    status=MemoryStatus.APPROVED.value,
+                    visibility=visibility,
+                )
+                mem.set_tags(["git", *(t.lower() for t in techs)])
+                sess.add(mem)
+                sess.flush()
 
-            commit_art = db.get_or_create_artifact(
-                sess,
-                kind=ArtifactKind.COMMIT.value,
-                repo=repo_name,
-                sha=sha,
-                external_id=sha[:7],
-                author=author,
-                timestamp=occurred_at,
-                metadata_json=f'{{"additions": {additions}, "deletions": {deletions}}}',
-            )
-            sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=commit_art.id, role="source"))
-            sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=repo_art.id, role="repo"))
-
-            for fpath in changed_files[:20]:
-                file_art = db.get_or_create_artifact(
+                commit_art = db.get_or_create_artifact(
                     sess,
-                    kind=ArtifactKind.FILE.value,
+                    kind=ArtifactKind.COMMIT.value,
                     repo=repo_name,
-                    external_id=fpath,
-                    uri=fpath,
+                    sha=sha,
+                    external_id=sha[:7],
+                    author=author,
+                    timestamp=occurred_at,
+                    metadata_json=f'{{"additions": {additions}, "deletions": {deletions}}}',
                 )
-                sess.add(
-                    MemoryArtifact(memory_id=mem.id, artifact_id=file_art.id, role="modified_file")
-                )
+                sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=commit_art.id, role="source"))
+                sess.add(MemoryArtifact(memory_id=mem.id, artifact_id=repo_art_id, role="repo"))
 
-            sess.add(
-                MemoryEntity(
-                    memory_id=mem.id,
-                    entity_id=proj_entity.id,
-                    relation=EntityRelation.CONTRIBUTED_TO.value,
-                    status=EntityLinkStatus.CONFIRMED.value,
-                    source="git",
-                )
-            )
-            for tech in techs:
-                t_ent = db.get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, tech)
+                for fpath in changed_files[:20]:
+                    file_art = db.get_or_create_artifact(
+                        sess,
+                        kind=ArtifactKind.FILE.value,
+                        repo=repo_name,
+                        external_id=fpath,
+                        uri=fpath,
+                    )
+                    sess.add(
+                        MemoryArtifact(
+                            memory_id=mem.id, artifact_id=file_art.id, role="modified_file"
+                        )
+                    )
+
                 sess.add(
                     MemoryEntity(
                         memory_id=mem.id,
-                        entity_id=t_ent.id,
-                        relation=EntityRelation.USED.value,
+                        entity_id=proj_entity_id,
+                        relation=EntityRelation.CONTRIBUTED_TO.value,
                         status=EntityLinkStatus.CONFIRMED.value,
                         source="git",
                     )
                 )
+                for tech in techs:
+                    t_ent = db.get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, tech)
+                    sess.add(
+                        MemoryEntity(
+                            memory_id=mem.id,
+                            entity_id=t_ent.id,
+                            relation=EntityRelation.USED.value,
+                            status=EntityLinkStatus.CONFIRMED.value,
+                            source="git",
+                        )
+                    )
+                mem_id = mem.id
+        except IntegrityError:
+            summary.skipped_duplicates += 1
+            continue
 
-            summary.imported_count += 1
-            summary.imported_ids.append(mem.id)
-            pending_embed.append((mem.id, c_hash, normalized))
+        summary.imported_count += 1
+        summary.imported_ids.append(mem_id)
+        pending_embed.append((mem_id, c_hash, normalized))
 
-    # Index FTS5 and embeddings outside the main relational write transaction
+    # Index FTS5 and embeddings outside relational write transactions
     for mid, _chash, _norm in pending_embed:
         db.sync_memory_fts(mid)
 
