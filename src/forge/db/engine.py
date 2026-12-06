@@ -132,8 +132,17 @@ class DatabaseManager:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(memories);").fetchall()}
             if "deleted_at" not in cols:
                 conn.execute("ALTER TABLE memories ADD COLUMN deleted_at DATETIME;")
+            if "source_key" not in cols:
+                conn.execute("ALTER TABLE memories ADD COLUMN source_key TEXT;")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS ix_memories_deleted_at ON memories (deleted_at);"
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_memories_active_source_key
+                ON memories (source_key)
+                WHERE source_key IS NOT NULL AND deleted_at IS NULL;
+                """
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS ix_memory_links_source_id ON memory_links (source_id);"
@@ -143,7 +152,7 @@ class DatabaseManager:
             )
             conn.execute(
                 """
-                INSERT INTO forge_meta(key, value) VALUES ('schema_version', '2')
+                INSERT INTO forge_meta(key, value) VALUES ('schema_version', '3')
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
                 """
             )
