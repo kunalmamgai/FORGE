@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from tests.conftest import DeterministicHashEmbedder
+from typer.testing import CliRunner
 
+from forge.cli import app
 from forge.db.models import EntityLinkStatus, MemoryStatus, MemoryType, Outcome, Visibility
 from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
 from forge.providers.factory import build_llm_provider
@@ -195,3 +198,87 @@ def test_ollama_llm_provider_defaults_think_false_and_falls_back(
     assert out1 == "Grounded answer"
     assert out2 == "Grounded answer"
     assert [("think" in c) for c in calls] == [True, False, False]
+
+
+def test_type_multipliers_boost_decisions_and_bugs_over_commits_and_explain(
+    forge_service: MemoryService, tmp_path: Path
+) -> None:
+    now = datetime.now(UTC)
+    commit_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Redis cache pool config adjustment",
+            raw_content="Updated Redis cache pool connection settings.",
+            memory_type=MemoryType.COMMIT.value,
+            project="cache-svc",
+            occurred_at=now,
+            importance=0.5,
+            confidence=1.0,
+        )
+    ).hydrated.memory.id
+    bug_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Redis cache pool timeout bug",
+            raw_content="Fixed Redis cache pool timeout under load.",
+            memory_type=MemoryType.BUG.value,
+            project="cache-svc",
+            occurred_at=now,
+            importance=0.5,
+            confidence=1.0,
+        )
+    ).hydrated.memory.id
+    decision_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Redis cache pool sizing decision",
+            raw_content="Chose bounded Redis cache pool sizing for latency stability.",
+            memory_type=MemoryType.DECISION.value,
+            project="cache-svc",
+            occurred_at=now,
+            importance=0.5,
+            confidence=1.0,
+        )
+    ).hydrated.memory.id
+
+    hits = forge_service.search("Redis cache pool", limit=5)
+    assert [h.memory.id for h in hits] == [decision_id, bug_id, commit_id]
+    by_id = {h.memory.id: h for h in hits}
+    assert by_id[decision_id].breakdown.type_multiplier == 1.25
+    assert by_id[bug_id].breakdown.type_multiplier == 1.20
+    assert by_id[commit_id].breakdown.type_multiplier == 0.60
+
+    # Verify CLI --explain prints type multiplier alongside ranking breakdown
+    runner = CliRunner()
+    home = tmp_path / ".forge_explain"
+    db_path = home / "forge.db"
+    base = ["--home", str(home), "--db", str(db_path)]
+    assert runner.invoke(app, [*base, "init"]).exit_code == 0
+    cfg_file = home / "config.toml"
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
+        encoding="utf-8",
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                *base,
+                "add",
+                "Router decision notes",
+                "--title",
+                "Router decision",
+                "--type",
+                "decision",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            [*base, "add", "Router commit notes", "--title", "Router commit", "--type", "commit"],
+        ).exit_code
+        == 0
+    )
+    explain_res = runner.invoke(app, [*base, "search", "Router", "--explain"])
+    assert explain_res.exit_code == 0
+    assert "type=1.25" in explain_res.output
+    assert "type=0.6" in explain_res.output
