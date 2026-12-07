@@ -725,6 +725,31 @@ def export_cmd(
 
 
 @app.command()
+def backup(
+    out: Path = typer.Option(..., "--out", "-o", help="Destination backup directory."),
+    include_sensitive: bool = typer.Option(
+        False,
+        "--include-sensitive",
+        help="Include sensitive memories in the companion Markdown export.",
+    ),
+) -> None:
+    """Create a WAL-safe SQLite snapshot and companion Markdown backup."""
+    svc = _state.get_service()
+    summary = svc.create_backup(out, include_sensitive=include_sensitive)
+    size_kb = round(summary.size_bytes / 1024.0, 1)
+    console.print(
+        Panel.fit(
+            f"[bold green]Backup complete[/bold green]\n"
+            f"SQLite snapshot: {summary.sqlite_path}\n"
+            f"Snapshot size:   {size_kb} KB ({summary.size_bytes} bytes)\n"
+            f"Memories in DB:  {summary.memory_count}\n"
+            f"Markdown export: {summary.markdown_dir} ({summary.exported_markdown_count} files)",
+            title="Forge Backup",
+        )
+    )
+
+
+@app.command()
 def stats() -> None:
     """Display local memory, evidence coverage, and search latency metrics."""
     svc = _state.get_service()

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections import deque
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,7 +36,7 @@ from forge.db.models import (
     Visibility,
 )
 from forge.ingest.git_ingest import GitIngestSummary, ingest_git_repo
-from forge.ingest.markdown import _format_artifact_citation
+from forge.ingest.markdown import _format_artifact_citation, export_memories_markdown
 from forge.ingest.normalize import (
     EvidenceSpec,
     ParsedMemoryDraft,
@@ -156,6 +158,17 @@ class MergeEntitiesResult:
     merged_links: int
     deduplicated_links: int
     reindexed_memories: int
+
+
+@dataclass
+class BackupSummary:
+    """Result from `forge backup`."""
+
+    sqlite_path: Path
+    markdown_dir: Path
+    memory_count: int
+    exported_markdown_count: int
+    size_bytes: int
 
 
 class MemoryService:
@@ -1443,3 +1456,50 @@ class MemoryService:
             reindexed_memories=reindexed,
         )
 
+    def create_backup(
+        self,
+        out_dir: Path,
+        *,
+        include_sensitive: bool = False,
+    ) -> BackupSummary:
+        """Create a WAL-safe SQLite snapshot and companion Markdown export."""
+        resolved_out = out_dir.expanduser().resolve()
+        resolved_out.mkdir(parents=True, exist_ok=True)
+
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        sqlite_path = resolved_out / f"forge-backup-{stamp}.db"
+        suffix = 1
+        while sqlite_path.exists():
+            sqlite_path = resolved_out / f"forge-backup-{stamp}-{suffix}.db"
+            suffix += 1
+
+        with (
+            closing(self.db.raw_connection()) as src_conn,
+            closing(sqlite3.connect(sqlite_path)) as dst_conn,
+        ):
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+
+        with closing(sqlite3.connect(sqlite_path)) as snap_conn:
+            active_count = int(
+                snap_conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL;"
+                ).fetchone()[0]
+            )
+
+        markdown_dir = resolved_out / "markdown"
+        _bundle, md_count = export_memories_markdown(
+            self.db,
+            output_path=markdown_dir,
+            include_private=True,
+            include_sensitive=include_sensitive,
+            include_drafts=True,
+        )
+
+        return BackupSummary(
+            sqlite_path=sqlite_path,
+            markdown_dir=markdown_dir,
+            memory_count=active_count,
+            exported_markdown_count=md_count,
+            size_bytes=sqlite_path.stat().st_size,
+        )
