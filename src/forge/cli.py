@@ -50,6 +50,8 @@ app = typer.Typer(
 )
 hook_app = typer.Typer(help="Install or remove non-blocking git post-commit hooks.")
 app.add_typer(hook_app, name="hook")
+entity_app = typer.Typer(help="Inspect and merge duplicate graph entities.")
+app.add_typer(entity_app, name="entity")
 console = Console()
 
 
@@ -829,6 +831,31 @@ def hook_uninstall(
         )
     else:
         console.print(f"[yellow]Removed Forge post-commit hook[/yellow] from {res.repo_root}")
+
+
+@entity_app.command("merge")
+def entity_merge(
+    from_name: str = typer.Argument(..., help="Duplicate entity name to merge from and delete."),
+    to_name: str = typer.Argument(..., help="Canonical target entity name to keep."),
+    kind: str = typer.Option(
+        EntityKind.TECHNOLOGY.value,
+        "--kind",
+        "-k",
+        help="Entity kind (technology|skill|concept|project|person|company).",
+    ),
+) -> None:
+    """Merge duplicate graph entities without PK collisions and refresh FTS5."""
+    svc = _state.get_service()
+    try:
+        res = svc.merge_entities(from_name, to_name, kind=kind)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]Merged entity[/green] '{res.source_name}' -> '{res.target_name}' ({res.kind})\n"
+        f"  Repointed links: {res.merged_links} | Deduplicated links: {res.deduplicated_links} | "
+        f"FTS refreshed: {res.reindexed_memories}"
+    )
 
 
 @app.command()
