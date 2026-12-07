@@ -12,7 +12,7 @@ import numpy as np
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, or_, select
 
-from forge.config import ForgeConfig
+from forge.config import ForgeConfig, canonicalize_entity_name
 from forge.db.engine import DatabaseManager, unpack_vector
 from forge.db.models import (
     Artifact,
@@ -146,6 +146,18 @@ class ForgeStats:
     active_days: int
 
 
+@dataclass
+class MergeEntitiesResult:
+    """Summary of merging two graph entities."""
+
+    kind: str
+    source_name: str
+    target_name: str
+    merged_links: int
+    deduplicated_links: int
+    reindexed_memories: int
+
+
 class MemoryService:
     """Facade owning all Forge database, retrieval, ingestion, and AI operations."""
 
@@ -165,6 +177,7 @@ class MemoryService:
             embedding_provider=self.embedding_provider,
             retrieval_config=config.retrieval,
             reranker=self.reranker_provider,
+            entity_aliases=config.entities.aliases,
         )
 
     def _get_or_create_artifact(self, sess: Session, spec: EvidenceSpec) -> Artifact:
@@ -179,7 +192,12 @@ class MemoryService:
         )
 
     def _get_or_create_entity(self, sess: Session, kind: str, name: str) -> Entity:
-        return self.db.get_or_create_entity(sess, kind, name)
+        return self.db.get_or_create_entity(
+            sess,
+            kind,
+            name,
+            aliases=self.config.entities.aliases,
+        )
 
     def add_memory(
         self,
@@ -627,6 +645,7 @@ class MemoryService:
             visibility=visibility,
             embedding_version=self.config.embedding.version,
             chunking_strategy=self.config.embedding.chunking_strategy,
+            entity_aliases=self.config.entities.aliases,
         )
 
     def get_memory(
@@ -898,7 +917,11 @@ class MemoryService:
             art_map.setdefault(mid, []).append(art)
 
         buckets: dict[str, dict] = {}
-        skill_low = skill.strip().lower() if skill else None
+        skill_low = (
+            canonicalize_entity_name(skill, aliases=self.config.entities.aliases).lower()
+            if skill
+            else None
+        )
 
         for ent, link, mem in rows:
             if (
@@ -1287,3 +1310,136 @@ class MemoryService:
             p95_latency_ms=round(p95, 3),
             active_days=len(active_days),
         )
+
+    def merge_entities(
+        self,
+        from_name: str,
+        to_name: str,
+        *,
+        kind: str = EntityKind.TECHNOLOGY.value,
+    ) -> MergeEntitiesResult:
+        """Merge a duplicate Entity into its canonical target and refresh FTS5."""
+        raw_from = from_name.strip().lower()
+        target_display = canonicalize_entity_name(
+            to_name,
+            kind=kind,
+            aliases=self.config.entities.aliases,
+        )
+        if not raw_from or not target_display:
+            raise ValueError("Both source and target entity names must be non-empty.")
+        target_canonical = target_display.lower()
+
+        affected_ids: set[str] = set()
+        merged_links = 0
+        deduplicated_links = 0
+
+        with self.db.session() as sess:
+            source = sess.exec(
+                select(Entity).where(Entity.kind == kind, Entity.canonical_name == raw_from)
+            ).first()
+            if source is None:
+                from_canonical = canonicalize_entity_name(
+                    from_name,
+                    kind=kind,
+                    aliases=self.config.entities.aliases,
+                ).lower()
+                source = sess.exec(
+                    select(Entity).where(
+                        Entity.kind == kind, Entity.canonical_name == from_canonical
+                    )
+                ).first()
+            if source is None:
+                raise KeyError(f"Entity '{from_name}' (kind={kind}) not found.")
+
+            source_label = source.name
+            target = sess.exec(
+                select(Entity).where(
+                    Entity.kind == kind, Entity.canonical_name == target_canonical
+                )
+            ).first()
+
+            if target is not None and target.id == source.id:
+                source.name = target_display
+                sess.add(source)
+                affected_ids.update(
+                    sess.exec(
+                        select(MemoryEntity.memory_id).where(MemoryEntity.entity_id == source.id)
+                    ).all()
+                )
+            else:
+                if target is None:
+                    target = Entity(
+                        kind=kind,
+                        name=target_display,
+                        canonical_name=target_canonical,
+                    )
+                    sess.add(target)
+                    sess.flush()
+
+                combined_aliases = sorted(
+                    {*target.aliases, *source.aliases, source.name} - {target.name},
+                    key=str.lower,
+                )
+                target.aliases_json = json.dumps(combined_aliases)
+                sess.add(target)
+
+                src_links = list(
+                    sess.exec(
+                        select(MemoryEntity).where(MemoryEntity.entity_id == source.id)
+                    ).all()
+                )
+                for src_link in src_links:
+                    affected_ids.add(src_link.memory_id)
+                    existing = sess.get(
+                        MemoryEntity,
+                        (src_link.memory_id, target.id, src_link.relation),
+                    )
+                    if existing is not None:
+                        existing.weight = max(existing.weight, src_link.weight)
+                        if src_link.status == EntityLinkStatus.CONFIRMED.value:
+                            existing.status = EntityLinkStatus.CONFIRMED.value
+                        sess.add(existing)
+                        sess.delete(src_link)
+                        deduplicated_links += 1
+                    else:
+                        sess.add(
+                            MemoryEntity(
+                                memory_id=src_link.memory_id,
+                                entity_id=target.id,
+                                relation=src_link.relation,
+                                weight=src_link.weight,
+                                status=src_link.status,
+                                source=src_link.source,
+                            )
+                        )
+                        sess.delete(src_link)
+                        merged_links += 1
+
+                sess.flush()
+                sess.delete(source)
+
+        reindexed = 0
+        if affected_ids:
+            with Session(self.db.engine) as sess:
+                approved_ids = list(
+                    sess.exec(
+                        select(Memory.id).where(
+                            Memory.id.in_(list(affected_ids)),
+                            Memory.status == MemoryStatus.APPROVED.value,
+                            Memory.deleted_at.is_(None),
+                        )
+                    ).all()
+                )
+            for mid in approved_ids:
+                self.db.sync_memory_fts(mid)
+                reindexed += 1
+
+        return MergeEntitiesResult(
+            kind=kind,
+            source_name=source_label,
+            target_name=target_display,
+            merged_links=merged_links,
+            deduplicated_links=deduplicated_links,
+            reindexed_memories=reindexed,
+        )
+

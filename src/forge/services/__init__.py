@@ -7,6 +7,7 @@ from forge.services.memory_service import (
     ForgeStats,
     HydratedMemory,
     MemoryService,
+    MergeEntitiesResult,
     ReindexSummary,
     SkillSummary,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "ForgeStats",
     "HydratedMemory",
     "MemoryService",
+    "MergeEntitiesResult",
     "ReindexSummary",
     "SkillSummary",
     "run_eval_file",
