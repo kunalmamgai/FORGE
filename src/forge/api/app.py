@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
+from forge import __version__
 from forge.config import ForgeConfig, load_config
 from forge.db.models import Memory, MemoryStatus, MemoryType, Outcome, SourceType, Visibility
 from forge.ingest.markdown import export_memories_json, export_memories_markdown
@@ -161,7 +162,7 @@ def create_app(
     svc = service or MemoryService(config or load_config())
     app = FastAPI(
         title="Forge Engineering Memory API",
-        version="0.2.0",
+        version=__version__,
         description="Local-first, evidence-linked personal engineering memory graph.",
     )
     app.state.service = svc
@@ -191,7 +192,7 @@ def create_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "0.2.0",
+            "version": __version__,
             "db_path": str(svc.db.db_path),
             "vec_enabled": svc.db.vec_enabled,
             "embedding_provider": svc.embedding_provider.provider_name,

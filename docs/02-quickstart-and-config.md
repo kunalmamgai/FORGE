@@ -97,9 +97,19 @@ recency_half_life_days = 90.0
 importance_weight = 0.15
 superseded_multiplier = 0.5
 
+[retrieval.type_multipliers]
+decision = 1.25
+bug = 1.2
+learning = 1.1
+note = 1.0
+commit = 0.6
+
 [redaction]
 enabled = true
 allowlist = []                         # Exact token strings preserved by SecretRedactor
+
+[entities]
+aliases = {}                           # Custom case-insensitive alias overrides e.g. { k8s = "Kubernetes" }
 
 [git]
 skip_merge_commits = true

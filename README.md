@@ -58,17 +58,21 @@ forge search "websocket reconnect" --since 30d --explain
 forge ask "What did I learn about auth?"
 forge timeline realtime-dashboard
 forge skills --weak
+forge entity merge nextjs Next.js
+forge backup --out ./forge-backups
 forge serve    # Opens dashboard at http://127.0.0.1:8765/
 forge mcp      # Starts MCP stdio server for Claude Desktop / Cursor
 ```
 
 ---
 
-## Key Architecture Highlights
+## Key Architecture Highlights (v0.2.1)
 
+- **Signal-weighted retrieval:** Hybrid search boosts `decision` (`1.25x`), `bug` (`1.20x`), and `learning` (`1.10x`) entries ahead of raw `commit` logs (`0.60x`), alongside recency decay and `supersedes` demotion.
+- **Atomic git deduplication & framework detection:** Active git commits enforce atomic `source_key` uniqueness (`schema_version = '3'`) against concurrent hooks, detect frameworks from config files and root manifests without over-tagging, and normalize technology aliases (`[entities.aliases]`).
 - **Pre-persistence privacy:** `SecretRedactor` masks API keys, tokens, DB passwords, RFC1918 URLs, and PII before anything hits SQLite, while preserving git SHAs and `localhost` URLs.
 - **Human-in-the-loop AI capture:** MCP `propose_memory` saves strictly as `status="draft"` (hidden from search and read tools) until you run `forge confirm <id>` or approve in the dashboard.
 - **Loopback & CSRF hardened:** `forge serve` binds to `127.0.0.1` without wildcard CORS and requires `Content-Type: application/json` on every `POST`, `PUT`, `PATCH`, and `DELETE` route.
-- **Zero-lock-in portable storage:** All data lives in `~/.forge/forge.db` (SQLite + WAL + FTS5 + `sqlite-vec`) with lossless YAML-frontmatter Markdown and JSON export/import (`forge export`).
+- **Zero-lock-in portable storage & backups:** All data lives in `~/.forge/forge.db` (SQLite + WAL + FTS5 + `sqlite-vec`) with WAL-safe live snapshots (`forge backup`) and lossless YAML-frontmatter Markdown and JSON export/import (`forge export`).
 
 See [CONTRIBUTING / Architecture & Extending Forge](docs/05-architecture-and-extending.md) for development and offline test verification (`ruff check src tests` and `pytest -v`).

@@ -7,6 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 
+from forge import __version__
 from forge.config import ForgeConfig, load_config
 from forge.db.models import (
     EntityLinkStatus,
@@ -115,7 +116,7 @@ def create_mcp_server(
             "source artifacts. When capturing a new engineering insight or fix via propose_memory, "
             "it enters as a draft awaiting explicit user confirmation."
         ),
-        version="0.2.0",
+        version=__version__,
     )
 
     @mcp.tool(name="search_memories", annotations=_READ_ONLY_ANNOTATIONS)

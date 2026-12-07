@@ -251,6 +251,17 @@ forge unlink <newer_id> <older_id> --type supersedes
 
 > **Note:** `supersedes` links run a BFS check (`target_id -> ... -> source_id`) to reject transitive cycles (`A -> B -> C -> A`). Active `supersedes` targets receive a ranking multiplier (`0.5` by default) and appear flagged with `superseded_by` across `show`, `search`, `ask`, and `timeline`.
 
+### Merging Duplicate Entities (`forge entity merge`)
+
+Normalize or collapse legacy duplicate technology/skill nodes without losing links or triggering primary-key collisions:
+
+```bash
+forge entity merge nextjs Next.js
+forge entity merge pg PostgreSQL --kind technology
+```
+
+---
+
 ### Soft vs. Hard Delete (`forge delete`)
 
 ```bash
@@ -262,9 +273,13 @@ forge delete <memory_id> --hard  # Permanent deletion; SQLite PRAGMA foreign_key
 
 ## 6. Backups, Reindexing, Metrics & Evaluation
 
-### Lossless Export (`forge export`)
+### Lossless Export & WAL-Safe Backup (`forge export`, `forge backup`)
 
 ```bash
+# Full WAL-safe SQLite snapshot (forge-backup-YYYYMMDD-HHMMSS.db) + markdown/ folder
+forge backup --out ./forge-backups
+forge backup --out ./forge-backups --include-sensitive
+
 # Directory of individual YYYY-MM-DD_<id>_<slug>.md files (default visibility: approved + shareable)
 forge export --format markdown --out ./memories-backup
 
@@ -331,6 +346,8 @@ It reports `Hit@5`, `Hit@10`, Mean Reciprocal Rank (`MRR`), top-1 evidence cover
 | `forge reject` | `MEMORY_ID` | Archive draft and reject proposed entity links |
 | `forge reindex` | `[--force]` | Rebuild `memories_fts` and `memories_vec` |
 | `forge export` | `-f/--format`, `-o/--out`, `-p/--project`, `--include-private`, `--include-sensitive`, `--include-drafts` | Export Markdown or JSON backup |
+| `forge backup` | `-o/--out`, `[--include-sensitive]` | WAL-safe `sqlite3` backup snapshot + `markdown/` export |
+| `forge entity merge` | `FROM_NAME TO_NAME`, `-k/--kind` | Merge duplicate entities cleanly and refresh FTS5 |
 | `forge stats` | *(none)* | Show memory counts, evidence coverage %, and p50/p95 latency |
 | `forge eval` | `DATASET_PATH` | Compute Hit@5, Hit@10, MRR, and latency on labeled queries |
 | `forge serve` | `--host`, `--port` | Start localhost REST API + web dashboard (`127.0.0.1:8765`) |
