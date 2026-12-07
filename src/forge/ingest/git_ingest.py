@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
+import tomllib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,7 +13,7 @@ from pathlib import Path
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
-from forge.config import GitIngestConfig
+from forge.config import GitIngestConfig, build_entity_alias_map, canonicalize_entity_name
 from forge.db.engine import DatabaseManager
 from forge.db.models import (
     Artifact,
@@ -58,16 +60,61 @@ _FILENAME_TECH_MAP: dict[str, str] = {
     "dockerfile": "Docker",
     "docker-compose.yml": "Docker",
     "docker-compose.yaml": "Docker",
+    "compose.yml": "Docker",
+    "compose.yaml": "Docker",
     "pyproject.toml": "Python",
+    "requirements.txt": "Python",
     "package.json": "Node.js",
     "cargo.toml": "Rust",
     "go.mod": "Go",
+}
+
+_KNOWN_PACKAGE_TECH_MAP: dict[str, str] = {
+    "next": "Next.js",
+    "react": "React",
+    "react-dom": "React",
+    "gsap": "GSAP",
+    "lenis": "Lenis",
+    "tailwindcss": "Tailwind CSS",
+    "@tailwindcss/postcss": "Tailwind CSS",
+    "@tailwindcss/vite": "Tailwind CSS",
+    "three": "Three.js",
+    "@types/three": "Three.js",
+    "@react-three/fiber": "Three.js",
+    "vite": "Vite",
+    "typescript": "TypeScript",
+    "prisma": "Prisma",
+    "@prisma/client": "Prisma",
+    "drizzle-orm": "Drizzle ORM",
+    "fastapi": "FastAPI",
+    "sqlalchemy": "SQLAlchemy",
+    "sqlmodel": "SQLModel",
+    "pydantic": "Pydantic",
+    "pytest": "pytest",
+    "uvicorn": "Uvicorn",
+    "httpx": "httpx",
+    "typer": "Typer",
+    "ruff": "Ruff",
+    "redis": "Redis",
+    "razorpay": "Razorpay",
+    "sqlite-vec": "SQLite",
+    "psycopg": "PostgreSQL",
+    "psycopg2": "PostgreSQL",
+    "psycopg2-binary": "PostgreSQL",
+    "asyncpg": "PostgreSQL",
+    "ollama": "Ollama",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "google-genai": "Gemini",
+    "fastembed": "fastembed",
+    "sentence-transformers": "sentence-transformers",
 }
 
 _BUG_SUBJECT_RE = re.compile(r"^(?:fix|bug|hotfix|revert)(?:\([^)]+\))?[:! ]", re.IGNORECASE)
 _DECISION_SUBJECT_RE = re.compile(
     r"^(?:refactor|arch|adr|decision)(?:\([^)]+\))?[:! ]", re.IGNORECASE
 )
+_DEP_SPLIT_RE = re.compile(r"[\s\[<>=!~;@]")
 
 
 @dataclass
@@ -98,17 +145,166 @@ def _run_git(repo_path: Path, args: list[str]) -> str:
     return proc.stdout
 
 
-def _detect_technologies(file_paths: list[str]) -> list[str]:
+def _extract_pkg_name(raw_req: str) -> str:
+    cleaned = raw_req.strip()
+    if not cleaned or cleaned.startswith("#"):
+        return ""
+    if cleaned.startswith("@") and "/" in cleaned:
+        # Scoped npm name such as @tailwindcss/postcss
+        return cleaned.lower()
+    return _DEP_SPLIT_RE.split(cleaned, maxsplit=1)[0].strip().lower()
+
+
+def _resolve_package_tech(pkg_name: str, alias_map: dict[str, str]) -> str | None:
+    low = pkg_name.strip().lower()
+    if not low:
+        return None
+    if low in _KNOWN_PACKAGE_TECH_MAP:
+        return canonicalize_entity_name(_KNOWN_PACKAGE_TECH_MAP[low], aliases=alias_map)
+    if low in alias_map:
+        return alias_map[low]
+    return None
+
+
+def _parse_root_manifests(
+    repo_root: Path, alias_map: dict[str, str]
+) -> dict[str, set[str]]:
+    """Parse root package.json, pyproject.toml, and requirements.txt once per ingest."""
+    manifests: dict[str, set[str]] = {}
+
+    pkg_json = repo_root / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+            libs: set[str] = set()
+            for section in ("dependencies", "devDependencies", "peerDependencies"):
+                deps = data.get(section)
+                if isinstance(deps, dict):
+                    for dep_name in deps:
+                        if resolved := _resolve_package_tech(str(dep_name), alias_map):
+                            libs.add(resolved)
+            if libs:
+                manifests["package.json"] = libs
+        except (OSError, ValueError):
+            pass
+
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            with pyproject.open("rb") as fh:
+                data = tomllib.load(fh)
+            raw_deps: list[str] = []
+            proj = data.get("project", {})
+            if isinstance(proj, dict):
+                raw_deps.extend(str(x) for x in proj.get("dependencies", []) or [])
+                opt = proj.get("optional-dependencies", {})
+                if isinstance(opt, dict):
+                    for group_deps in opt.values():
+                        raw_deps.extend(str(x) for x in group_deps or [])
+            poetry_deps = data.get("tool", {}).get("poetry", {}).get("dependencies", {})
+            if isinstance(poetry_deps, dict):
+                raw_deps.extend(str(k) for k in poetry_deps if str(k).lower() != "python")
+            libs = set()
+            for raw in raw_deps:
+                if resolved := _resolve_package_tech(_extract_pkg_name(raw), alias_map):
+                    libs.add(resolved)
+            if libs:
+                manifests["pyproject.toml"] = libs
+        except (OSError, ValueError):
+            pass
+
+    req_txt = repo_root / "requirements.txt"
+    if req_txt.is_file():
+        try:
+            libs = set()
+            for line in req_txt.read_text(encoding="utf-8").splitlines():
+                stripped = line.split("#", 1)[0].strip()
+                if not stripped or stripped.startswith("-"):
+                    continue
+                if resolved := _resolve_package_tech(_extract_pkg_name(stripped), alias_map):
+                    libs.add(resolved)
+            if libs:
+                manifests["requirements.txt"] = libs
+        except OSError:
+            pass
+
+    return manifests
+
+
+def _compile_manifest_patterns(
+    manifest_libs: dict[str, set[str]], alias_map: dict[str, str]
+) -> dict[str, list[re.Pattern[str]]]:
+    """Build boundary-safe match patterns for every library discovered in manifests."""
+    all_libs = {lib for libs in manifest_libs.values() for lib in libs}
+    reverse_terms: dict[str, set[str]] = {lib: {lib} for lib in all_libs}
+
+    for alias_key, canonical in alias_map.items():
+        if canonical in reverse_terms:
+            reverse_terms[canonical].add(alias_key)
+    for pkg_name, canonical in _KNOWN_PACKAGE_TECH_MAP.items():
+        norm_canon = canonicalize_entity_name(canonical, aliases=alias_map)
+        if norm_canon in reverse_terms and not pkg_name.startswith("@"):
+            reverse_terms[norm_canon].add(pkg_name)
+
+    compiled: dict[str, list[re.Pattern[str]]] = {}
+    for canonical, terms in reverse_terms.items():
+        compiled[canonical] = [
+            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            for t in sorted(terms)
+            if t
+        ]
+    return compiled
+
+
+def _detect_technologies(
+    file_paths: list[str],
+    *,
+    subject: str = "",
+    body: str = "",
+    manifest_libs: dict[str, set[str]] | None = None,
+    manifest_patterns: dict[str, list[re.Pattern[str]]] | None = None,
+    entity_aliases: dict[str, str] | None = None,
+) -> list[str]:
     techs: set[str] = set()
     for raw in file_paths:
         p = Path(raw)
+        posix_low = p.as_posix().lower()
         name_low = p.name.lower()
+
         if name_low in _FILENAME_TECH_MAP:
             techs.add(_FILENAME_TECH_MAP[name_low])
+        if name_low.startswith("next.config."):
+            techs.add("Next.js")
+        elif name_low.startswith("vite.config."):
+            techs.add("Vite")
+        elif name_low.startswith("tailwind.config."):
+            techs.add("Tailwind CSS")
+        elif name_low.startswith(("dockerfile.", "docker-compose.")):
+            techs.add("Docker")
+        if ".github/workflows/" in posix_low or posix_low.startswith(".github/workflows/"):
+            techs.add("GitHub Actions")
+
         ext_low = p.suffix.lower()
         if ext_low in _EXTENSION_TECH_MAP:
             techs.add(_EXTENSION_TECH_MAP[ext_low])
-    return sorted(techs)
+
+    if manifest_libs:
+        changed_posix = {Path(fp).as_posix().lower() for fp in file_paths}
+        for manifest_name, libs in manifest_libs.items():
+            if manifest_name in changed_posix:
+                techs.update(libs)
+
+    if manifest_patterns:
+        corpus = "\n".join(part for part in (subject, body, *file_paths) if part)
+        for lib_name, patterns in manifest_patterns.items():
+            if any(pat.search(corpus) for pat in patterns):
+                techs.add(lib_name)
+
+    canonicalized = {
+        canonicalize_entity_name(t, kind=EntityKind.TECHNOLOGY.value, aliases=entity_aliases)
+        for t in techs
+    }
+    return sorted(t for t in canonicalized if t)
 
 
 def _is_noise_commit(subject: str, patterns: list[re.Pattern[str]]) -> bool:
@@ -132,12 +328,17 @@ def ingest_git_repo(
     visibility: str = Visibility.SHAREABLE.value,
     embedding_version: str = "v1",
     chunking_strategy: str = "whole_memory_v1",
+    entity_aliases: dict[str, str] | None = None,
 ) -> GitIngestSummary:
     """Ingest commits from a local git repository into Forge memories & artifacts."""
     root_str = _run_git(repo_path, ["rev-parse", "--show-toplevel"]).strip()
     root_path = Path(root_str).resolve()
     repo_name = (project or root_path.name).strip()
     norm_repo = repo_name.lower()
+
+    alias_map = build_entity_alias_map(entity_aliases)
+    manifest_libs = _parse_root_manifests(root_path, alias_map)
+    manifest_patterns = _compile_manifest_patterns(manifest_libs, alias_map)
 
     log_args = [
         "log",
@@ -263,7 +464,14 @@ def ingest_git_repo(
             raw_lines.append(f"Changed files: {files_preview}")
         raw_content = "\n\n".join(raw_lines)
 
-        techs = _detect_technologies(changed_files)
+        techs = _detect_technologies(
+            changed_files,
+            subject=subj_red.text,
+            body=body_red.text,
+            manifest_libs=manifest_libs,
+            manifest_patterns=manifest_patterns,
+            entity_aliases=entity_aliases,
+        )
         normalized = normalize_memory_text(
             title=subj_red.text,
             raw_content=raw_content,
@@ -336,7 +544,12 @@ def ingest_git_repo(
                     )
                 )
                 for tech in techs:
-                    t_ent = db.get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, tech)
+                    t_ent = db.get_or_create_entity(
+                        sess,
+                        EntityKind.TECHNOLOGY.value,
+                        tech,
+                        aliases=entity_aliases,
+                    )
                     sess.add(
                         MemoryEntity(
                             memory_id=mem.id,
