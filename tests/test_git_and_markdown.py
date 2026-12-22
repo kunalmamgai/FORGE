@@ -468,3 +468,58 @@ def test_wal_safe_backup_and_sensitive_exclusion(tmp_path: Path) -> None:
         p.read_text(encoding="utf-8") for p in (backup_dir_2 / "markdown").glob("*.md")
     )
     assert "Sensitive secret note" in md_texts_2
+
+
+def test_git_ingest_sanitizes_remotes_and_blocks_local_file_uris(
+    forge_service: MemoryService, tmp_path: Path
+) -> None:
+    def _init_with_commit(name: str, remote_url: str | None) -> Path:
+        repo = tmp_path / name
+        repo.mkdir()
+        _git(repo, "init")
+        _git(repo, "config", "user.name", "Kunal Dev")
+        _git(repo, "config", "user.email", "kunal@example.com")
+        if remote_url is not None:
+            _git(repo, "remote", "add", "origin", remote_url)
+        (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", f"feat: init {name}")
+        return repo
+
+    local_repo = _init_with_commit("local-only-app", None)
+    s_local = forge_service.ingest_git(local_repo)
+    assert s_local.imported_count == 1
+    mem_local = forge_service.get_memory(s_local.imported_ids[0])
+    assert mem_local is not None
+    repo_arts_local = [a for a in mem_local.artifacts if a.kind == "repo"]
+    assert len(repo_arts_local) == 1
+    assert repo_arts_local[0].uri is None
+    assert repo_arts_local[0].external_id == "repo:local-only-app"
+    assert all(not (a.uri or "").startswith("file:") for a in mem_local.artifacts)
+    assert "repo:local-only-app" in mem_local.citation_strings()
+
+    https_repo = _init_with_commit(
+        "https-token-app",
+        "https://x-access-token:ghp_secretTokenValue123456@github.com/acme/demo-app.git",
+    )
+    s_https = forge_service.ingest_git(https_repo)
+    mem_https = forge_service.get_memory(s_https.imported_ids[0])
+    assert mem_https is not None
+    repo_art_https = next(a for a in mem_https.artifacts if a.kind == "repo")
+    assert repo_art_https.uri == "https://github.com/acme/demo-app.git"
+    assert "ghp_secretTokenValue" not in (repo_art_https.uri or "")
+
+    ssh_repo = _init_with_commit("scp-ssh-app", "git@github.com:acme/ssh-repo.git")
+    s_ssh = forge_service.ingest_git(ssh_repo)
+    mem_ssh = forge_service.get_memory(s_ssh.imported_ids[0])
+    assert mem_ssh is not None
+    repo_art_ssh = next(a for a in mem_ssh.artifacts if a.kind == "repo")
+    assert repo_art_ssh.uri == "git@github.com:acme/ssh-repo.git"
+
+    file_remote_repo = _init_with_commit("file-remote-app", tmp_path.resolve().as_uri())
+    s_file = forge_service.ingest_git(file_remote_repo)
+    mem_file = forge_service.get_memory(s_file.imported_ids[0])
+    assert mem_file is not None
+    repo_art_file = next(a for a in mem_file.artifacts if a.kind == "repo")
+    assert repo_art_file.uri is None
+    assert repo_art_file.external_id == "repo:file-remote-app"

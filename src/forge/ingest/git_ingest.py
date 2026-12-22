@@ -9,6 +9,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -115,6 +116,10 @@ _DECISION_SUBJECT_RE = re.compile(
     r"^(?:refactor|arch|adr|decision)(?:\([^)]+\))?[:! ]", re.IGNORECASE
 )
 _DEP_SPLIT_RE = re.compile(r"[\s\[<>=!~;@]")
+_SCP_REMOTE_RE = re.compile(
+    r"^(?P<user>[^:@/\s\\]+)(?::[^@/\s]+)?@(?P<host>[^:/\s\\]+):(?P<path>.+)$"
+)
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
 
 @dataclass
@@ -314,6 +319,58 @@ def _is_noise_commit(subject: str, patterns: list[re.Pattern[str]]) -> bool:
     return any(pat.search(stripped) for pat in patterns)
 
 
+def _sanitize_remote_url(raw_url: str) -> str | None:
+    """Strip credentials from remote URLs and reject local filesystem paths / `file://` URLs."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low.startswith("file:") or _WINDOWS_DRIVE_PATH_RE.match(cleaned):
+        return None
+
+    if "://" in cleaned:
+        parts = urlsplit(cleaned)
+        if not parts.scheme or parts.scheme.lower() == "file" or not parts.hostname:
+            return None
+        host = parts.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        if parts.scheme.lower() == "ssh" and parts.username and parts.password is None:
+            if parts.username == "git":
+                netloc = f"git@{netloc}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+    scp = _SCP_REMOTE_RE.match(cleaned)
+    if scp:
+        user = scp.group("user")
+        host = scp.group("host")
+        path = scp.group("path").lstrip("/")
+        if user == "git":
+            return f"git@{host}:{path}"
+        return f"ssh://{host}/{path}"
+
+    return None
+
+
+def _resolve_repo_artifact(repo_path: Path, repo_name: str) -> tuple[str | None, str]:
+    """Resolve safe `(uri, external_id)` for a repository without persisting local `file:///`."""
+    fallback_id = f"repo:{repo_name.lower()}"
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode == 0:
+        sanitized = _sanitize_remote_url(proc.stdout)
+        if sanitized:
+            return sanitized, fallback_id
+    return None, fallback_id
+
+
 def ingest_git_repo(
     *,
     db: DatabaseManager,
@@ -359,13 +416,15 @@ def ingest_git_repo(
     records = [rec for rec in raw_log.split("\x1e") if rec.strip()]
     pending_embed: list[tuple[str, str, str]] = []
 
+    repo_uri, repo_ext_id = _resolve_repo_artifact(root_path, repo_name)
+
     with db.session() as sess:
         repo_art = db.get_or_create_artifact(
             sess,
             kind=ArtifactKind.REPO.value,
             repo=repo_name,
-            external_id=repo_name,
-            uri=root_path.as_uri(),
+            external_id=repo_ext_id,
+            uri=repo_uri,
         )
         proj_entity = db.get_or_create_entity(sess, EntityKind.PROJECT.value, repo_name)
         repo_art_id = repo_art.id

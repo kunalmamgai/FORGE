@@ -48,6 +48,8 @@ class RetrievalConfig(BaseModel):
     recency_weight: float = 0.25
     recency_half_life_days: float = 90.0
     importance_weight: float = 0.15
+    min_vector_similarity: float = 0.35
+    exact_match_boost: float = 1.5
     superseded_multiplier: float = 0.5
     type_multipliers: dict[str, float] = Field(
         default_factory=lambda: {

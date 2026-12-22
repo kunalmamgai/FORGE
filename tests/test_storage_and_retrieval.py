@@ -282,3 +282,224 @@ def test_type_multipliers_boost_decisions_and_bugs_over_commits_and_explain(
     assert explain_res.exit_code == 0
     assert "type=1.25" in explain_res.output
     assert "type=0.6" in explain_res.output
+
+
+def test_exact_sha_filename_and_vector_similarity_gating(
+    forge_service: MemoryService, forge_config, tmp_path: Path
+) -> None:
+    now = datetime.now(UTC)
+    commit_res = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Document initial portfolio system architecture",
+            raw_content="Added system topology notes for the portfolio service.",
+            memory_type=MemoryType.COMMIT.value,
+            project="Personal_Portfolio",
+            occurred_at=now - timedelta(days=10),
+            importance=0.45,
+            confidence=0.95,
+            source_key="git:personal_portfolio:6063fa4a1b2c3d4e5f00112233445566778899aa",
+            evidence=[
+                parse_evidence_spec(
+                    "commit:Personal_Portfolio@6063fa4a1b2c3d4e5f00112233445566778899aa",
+                    "Personal_Portfolio",
+                ),
+                parse_evidence_spec("file:docs/ARCHITECTURE.md", "Personal_Portfolio"),
+            ],
+        )
+    )
+    target_id = commit_res.hydrated.memory.id
+
+    other_proj_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Update service documentation in secondary repo",
+            raw_content="Added secondary service onboarding notes.",
+            memory_type=MemoryType.COMMIT.value,
+            project="secondary-svc",
+            occurred_at=now - timedelta(days=15),
+            importance=0.40,
+            confidence=0.95,
+            evidence=[parse_evidence_spec("file:docs/ARCHITECTURE.md", "secondary-svc")],
+        )
+    ).hydrated.memory.id
+
+    # Draft and soft-deleted memories referencing the same file/SHA must remain excluded
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Draft architecture commit",
+            raw_content="Pending draft for 6063fa4 and ARCHITECTURE.md.",
+            memory_type=MemoryType.COMMIT.value,
+            project="Personal_Portfolio",
+            evidence=[parse_evidence_spec("file:docs/ARCHITECTURE.md", "Personal_Portfolio")],
+        ),
+        status=MemoryStatus.DRAFT.value,
+    )
+    deleted_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Deleted architecture commit",
+            raw_content="Archived commit mentioning docs/ARCHITECTURE.md.",
+            memory_type=MemoryType.COMMIT.value,
+            project="Personal_Portfolio",
+            evidence=[parse_evidence_spec("file:docs/ARCHITECTURE.md", "Personal_Portfolio")],
+        )
+    ).hydrated.memory.id
+    forge_service.delete_memory(deleted_id, hard=False)
+
+    private_arch_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Private architecture draft commit",
+            raw_content="Internal notes for docs/ARCHITECTURE.md.",
+            memory_type=MemoryType.COMMIT.value,
+            project="Personal_Portfolio",
+            visibility=Visibility.PRIVATE.value,
+            evidence=[parse_evidence_spec("file:docs/ARCHITECTURE.md", "Personal_Portfolio")],
+        )
+    ).hydrated.memory.id
+
+    # High-importance unrelated recent decision (zero keyword overlap) must NOT hijack exact hits
+    decision_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Adopt static edge caching for marketing landing pages",
+            raw_content="Selected CDN edge cache headers and cache invalidation policy.",
+            memory_type=MemoryType.DECISION.value,
+            project="Personal_Portfolio",
+            occurred_at=now,
+            importance=0.95,
+            confidence=1.0,
+        )
+    ).hydrated.memory.id
+
+    sha_hits = forge_service.search("6063fa4", limit=5)
+    assert sha_hits
+    assert sha_hits[0].memory.id == target_id
+    assert sha_hits[0].breakdown.exact_match_boost == 1.5
+    assert sha_hits[0].breakdown.type_multiplier == 1.0
+    assert all(h.memory.id != deleted_id for h in sha_hits)
+
+    # Basename query matches nested file artifact path and obeys active project/visibility filters
+    file_hits = forge_service.search(
+        "ARCHITECTURE.md",
+        limit=5,
+        filters=SearchFilters(visibilities=(Visibility.SHAREABLE.value,)),
+    )
+    assert file_hits
+    assert {h.memory.id for h in file_hits[:2]} == {target_id, other_proj_id}
+    assert all(h.breakdown.exact_match_boost == 1.5 for h in file_hits[:2])
+    assert all(h.breakdown.type_multiplier == 1.0 for h in file_hits[:2])
+    assert all(h.memory.id not in {deleted_id, private_arch_id} for h in file_hits)
+
+    portfolio_hits = forge_service.search(
+        "ARCHITECTURE.md",
+        limit=5,
+        filters=SearchFilters(
+            project="Personal_Portfolio",
+            visibilities=(Visibility.SHAREABLE.value,),
+        ),
+    )
+    assert [h.memory.id for h in portfolio_hits] == [target_id]
+
+    proj_hits = forge_service.search(
+        "ARCHITECTURE.md",
+        limit=5,
+        filters=SearchFilters(project="secondary-svc"),
+    )
+    assert [h.memory.id for h in proj_hits] == [other_proj_id]
+
+    # Verify cosine-similarity gating & scaling prevent weak vector neighbors from inflating ~1.0
+    class _ControlledVectorProvider:
+        provider_name = "controlled-vec"
+        model_name = "controlled-vec-4"
+        is_available = True
+        dimension = 4
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            vecs = []
+            for txt in texts:
+                if "edge caching" in txt.lower():
+                    # cos([1,0,0,0], [0.20, 0.9798, 0, 0]) = 0.20 (< 0.35 floor)
+                    vecs.append([0.20, 0.9797959, 0.0, 0.0])
+                elif "secondary service" in txt.lower():
+                    # cos([1,0,0,0], [0.40, 0.9165, 0, 0]) = 0.40 (>= 0.35, weak)
+                    vecs.append([0.40, 0.9165151, 0.0, 0.0])
+                else:
+                    vecs.append([0.90, 0.4358899, 0.0, 0.0])
+            return vecs
+
+        def embed_query(self, _query: str) -> list[float]:
+            return [1.0, 0.0, 0.0, 0.0]
+
+    vec_home = tmp_path / ".forge_vec"
+    vec_cfg = forge_config.model_copy(
+        update={"home_dir": vec_home, "db_path": vec_home / "forge.db"}
+    )
+    vec_cfg.ensure_dirs()
+    vec_svc = MemoryService(vec_cfg)
+    vec_svc.embedding_provider = _ControlledVectorProvider()
+    vec_svc.retriever.embedding_provider = vec_svc.embedding_provider
+
+    d_low = vec_svc.add_memory(
+        ParsedMemoryDraft(
+            title="Edge caching CDN note",
+            raw_content="Low similarity vector item.",
+            memory_type=MemoryType.DECISION.value,
+            occurred_at=now,
+            importance=0.9,
+        )
+    ).hydrated.memory.id
+    d_weak = vec_svc.add_memory(
+        ParsedMemoryDraft(
+            title="Secondary service vector note",
+            raw_content="Moderate-low similarity vector item.",
+            memory_type=MemoryType.LEARNING.value,
+            occurred_at=now,
+        )
+    ).hydrated.memory.id
+    d_high = vec_svc.add_memory(
+        ParsedMemoryDraft(
+            title="Exact vector match item",
+            raw_content="High similarity match.",
+            memory_type=MemoryType.LEARNING.value,
+            occurred_at=now,
+        )
+    ).hydrated.memory.id
+    assert decision_id != d_low
+
+    vec_hits = vec_svc.search("completely unmatched query", limit=5, mode="vector")
+    vec_by_id = {h.memory.id: h for h in vec_hits}
+    assert d_low not in vec_by_id  # Gated out by min_vector_similarity=0.35
+    assert d_weak in vec_by_id
+    assert vec_by_id[d_weak].breakdown.vec_similarity == 0.4
+    assert vec_by_id[d_weak].breakdown.vec_score < 0.25  # Not inflated near 1.0
+    assert vec_hits[0].memory.id == d_high
+
+    # Verify CLI --explain prints sim= and exact= cleanly
+    runner = CliRunner()
+    home = tmp_path / ".forge_exact_explain"
+    db_path = home / "forge.db"
+    base = ["--home", str(home), "--db", str(db_path)]
+    assert runner.invoke(app, [*base, "init"]).exit_code == 0
+    cfg_file = home / "config.toml"
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
+        encoding="utf-8",
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                *base,
+                "add",
+                "Check portfolio doc change",
+                "--title",
+                "Architecture commit",
+                "--type",
+                "commit",
+                "--evidence",
+                "commit:6063fa4",
+            ],
+        ).exit_code
+        == 0
+    )
+    res_ex = runner.invoke(app, [*base, "search", "6063fa4", "--explain"])
+    assert res_ex.exit_code == 0
+    assert "exact=1.5" in res_ex.output
+    assert "type=1.0" in res_ex.output

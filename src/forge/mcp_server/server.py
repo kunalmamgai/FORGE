@@ -13,6 +13,7 @@ from forge.db.models import (
     EntityLinkStatus,
     MemoryStatus,
     MemoryType,
+    Outcome,
     SourceType,
     Visibility,
 )
@@ -227,6 +228,7 @@ def create_mcp_server(
         what_happened: str | None = None,
         fix: str | None = None,
         lesson: str | None = None,
+        outcome: str | None = None,
         artifacts: list[str] | None = None,
         technologies: list[str] | None = None,
         tags: list[str] | None = None,
@@ -235,6 +237,15 @@ def create_mcp_server(
         """Submit a structured engineering memory draft for human review (`status='draft'`)."""
         valid_types = {t.value for t in MemoryType}
         resolved_type = memory_type if memory_type in valid_types else MemoryType.LEARNING.value
+        valid_outcomes = {o.value for o in Outcome}
+        norm_outcome = outcome.strip().lower() if outcome and outcome.strip() else ""
+        if norm_outcome in valid_outcomes:
+            resolved_outcome = norm_outcome
+        elif fix and fix.strip():
+            resolved_outcome = Outcome.SOLVED.value
+        else:
+            resolved_outcome = Outcome.UNKNOWN.value
+
         ev_specs = [
             parse_evidence_spec(str(ev), default_project=project)
             for ev in (artifacts or [])
@@ -250,6 +261,7 @@ def create_mcp_server(
             what_happened=what_happened,
             fix=fix,
             lesson=lesson,
+            outcome=resolved_outcome,
             source_type=SourceType.MCP.value,
             visibility=Visibility.SHAREABLE.value,
             tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
@@ -267,6 +279,7 @@ def create_mcp_server(
         return {
             "memory_id": mem.id,
             "status": mem.status,
+            "outcome": mem.outcome,
             "deduplicated": res.deduplicated,
             "redacted_counts": res.redacted_counts,
             "message": (

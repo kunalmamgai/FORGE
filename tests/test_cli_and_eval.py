@@ -7,12 +7,24 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
+from forge import __version__
 from forge.cli import app
 from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
 from forge.services.eval import run_eval_file
 from forge.services.memory_service import MemoryService
 
 runner = CliRunner()
+
+
+def test_cli_version_flag() -> None:
+    res_long = runner.invoke(app, ["--version"])
+    assert res_long.exit_code == 0
+    assert res_long.output.strip() == f"forge {__version__}"
+    assert "0.2.2" in res_long.output
+
+    res_short = runner.invoke(app, ["-V"])
+    assert res_short.exit_code == 0
+    assert res_short.output.strip() == f"forge {__version__}"
 
 
 def test_cli_daily_workflow(tmp_path: Path) -> None:

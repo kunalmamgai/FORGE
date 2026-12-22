@@ -84,3 +84,58 @@ async def test_mcp_propose_memory_draft_redaction_and_deduplication(
     assert res3["deduplicated"] is True
     assert res3["memory_id"] == draft_id
     assert res3["status"] == MemoryStatus.APPROVED.value
+
+
+@pytest.mark.asyncio
+async def test_mcp_propose_memory_outcome_defaults_and_overrides(
+    forge_service: MemoryService,
+) -> None:
+    mcp = create_mcp_server(service=forge_service)
+
+    # Fix present + outcome omitted -> defaults to "solved"
+    with_fix = _decode(
+        await mcp.call_tool(
+            "propose_memory",
+            {
+                "title": "Resolve Windows detached hook termination",
+                "memory_type": "bug",
+                "project": "forge",
+                "fix": "Spawned child process with DETACHED_PROCESS flags.",
+            },
+        )
+    )
+    assert with_fix["outcome"] == "solved"
+    stored_fix = forge_service.get_memory(with_fix["memory_id"])
+    assert stored_fix is not None
+    assert stored_fix.memory.outcome == "solved"
+
+    # No fix + outcome omitted -> defaults to "unknown"
+    no_fix = _decode(
+        await mcp.call_tool(
+            "propose_memory",
+            {
+                "title": "Investigate intermittent CI flakiness",
+                "memory_type": "learning",
+                "project": "forge",
+            },
+        )
+    )
+    assert no_fix["outcome"] == "unknown"
+
+    # Explicit outcome="partial" overrides the fix-based default cleanly
+    explicit_partial = _decode(
+        await mcp.call_tool(
+            "propose_memory",
+            {
+                "title": "Mitigated memory spike in batch embedder",
+                "memory_type": "bug",
+                "project": "forge",
+                "fix": "Added chunked batching while investigating peak RSS.",
+                "outcome": "partial",
+            },
+        )
+    )
+    assert explicit_partial["outcome"] == "partial"
+    stored_partial = forge_service.get_memory(explicit_partial["memory_id"])
+    assert stored_partial is not None
+    assert stored_partial.memory.outcome == "partial"

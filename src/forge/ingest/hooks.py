@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
+import traceback
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 _START_MARKER = "# >>> forge-post-commit >>>"
 _END_MARKER = "# <<< forge-post-commit <<<"
+_MAX_HOOK_LOG_BYTES = 1_048_576
 _BLOCK_RE = re.compile(
     rf"\n?{re.escape(_START_MARKER)}[\s\S]*?{re.escape(_END_MARKER)}\n?",
     re.MULTILINE,
 )
+_MSYS_DRIVE_RE = re.compile(r"^/([a-zA-Z])(?:/(.*))?$")
 
 
 @dataclass
@@ -30,15 +36,21 @@ class HookResult:
     command_preview: str = ""
 
 
+def normalize_hook_path(raw_path: Path | str) -> Path:
+    """Resolve a path safely, normalizing MSYS `/c/...` paths on Windows."""
+    text = str(raw_path).strip()
+    if os.name == "nt" and text:
+        match = _MSYS_DRIVE_RE.match(text)
+        if match and not Path(text).exists():
+            drive = match.group(1).upper()
+            rest = match.group(2) or ""
+            text = f"{drive}:/{rest}"
+    return Path(text or ".").expanduser().resolve()
+
+
 def to_posix_hook_path(path: Path) -> str:
-    """Convert a local filesystem path into a POSIX path usable by Git Bash / sh."""
-    resolved = path.expanduser().resolve()
-    raw = str(resolved)
-    if os.name == "nt" and len(raw) >= 2 and raw[1] == ":":
-        drive = raw[0].lower()
-        rest = raw[2:].replace("\\", "/")
-        return f"/{drive}{rest}"
-    return resolved.as_posix()
+    """Return a forward-slash native path string safe under Git Bash and MSYS_NO_PATHCONV."""
+    return path.expanduser().resolve().as_posix()
 
 
 def resolve_forge_command(
@@ -46,7 +58,7 @@ def resolve_forge_command(
     home_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> list[str]:
-    """Resolve the absolute Forge executable (or `python -m forge.cli`) for hook invocation."""
+    """Resolve the Forge executable (or `python -m forge.cli`) using forward-slash native paths."""
     py_dir = Path(sys.executable).resolve().parent
     exe_name = "forge.exe" if os.name == "nt" else "forge"
     candidate = py_dir / exe_name
@@ -58,9 +70,9 @@ def resolve_forge_command(
         cmd = [to_posix_hook_path(Path(sys.executable)), "-m", "forge.cli"]
 
     if home_dir is not None:
-        cmd.extend(["--home", to_posix_hook_path(home_dir)])
+        cmd.extend(["--home", to_posix_hook_path(normalize_hook_path(home_dir))])
     if db_path is not None:
-        cmd.extend(["--db", to_posix_hook_path(db_path)])
+        cmd.extend(["--db", to_posix_hook_path(normalize_hook_path(db_path))])
     return cmd
 
 
@@ -91,6 +103,105 @@ def _resolve_git_paths(repo_path: Path) -> tuple[Path, Path]:
     return repo_root, git_dir
 
 
+def resolve_hook_log_path(home_dir: Path | None = None) -> Path:
+    """Return the path to Forge's hook error log (`~/.forge/hook.log`)."""
+    base = (
+        normalize_hook_path(home_dir)
+        if home_dir is not None
+        else (Path.home() / ".forge").resolve()
+    )
+    return base / "hook.log"
+
+
+def append_hook_log(
+    home_dir: Path | None,
+    message: str,
+    *,
+    max_bytes: int = _MAX_HOOK_LOG_BYTES,
+) -> Path:
+    """Append a timestamped message to `hook.log` and cap file size at `max_bytes` (1 MB)."""
+    log_path = resolve_hook_log_path(home_dir)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = f"[{stamp}] {message.rstrip()}\n"
+    with log_path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(entry)
+
+    if max_bytes > 0 and log_path.stat().st_size > max_bytes:
+        raw = log_path.read_bytes()
+        keep_target = max(1, max_bytes // 2)
+        if len(raw) > keep_target:
+            sliced = raw[-keep_target:]
+            nl_idx = sliced.find(b"\n")
+            if nl_idx != -1 and nl_idx + 1 < len(sliced):
+                sliced = sliced[nl_idx + 1 :]
+            if len(sliced) > max_bytes:
+                sliced = sliced[-max_bytes:]
+            log_path.write_bytes(sliced)
+    return log_path
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Check whether a worker PID is currently alive across Windows and POSIX."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_hook_lock(lock_file: Path, *, stale_seconds: int = 60) -> bool:
+    """Acquire `.git/forge-hook.lock` atomically, clearing locks older than `stale_seconds`."""
+    for _ in range(2):
+        if lock_file.exists():
+            try:
+                stat_res = lock_file.stat()
+                age = time.time() - stat_res.st_mtime
+                raw_pid = lock_file.read_text(encoding="utf-8", errors="replace").strip()
+                lock_pid = int(raw_pid) if raw_pid.isdigit() else 0
+                if 0 <= age < stale_seconds and _is_pid_running(lock_pid):
+                    return False
+                lock_file.unlink(missing_ok=True)
+            except OSError:
+                return False
+
+        try:
+            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
 def build_hook_block(
     *,
     repo_root: Path,
@@ -98,38 +209,122 @@ def build_hook_block(
     forge_cmd: list[str],
     project: str | None = None,
 ) -> str:
-    """Build the marker-delimited POSIX shell block for `.git/hooks/post-commit`."""
-    lock_posix = to_posix_hook_path(git_dir / "forge-hook.lock")
-    repo_posix = to_posix_hook_path(repo_root)
+    """Build the marker-delimited shell block invoking Forge's detached Python hook runner."""
+    _ = (repo_root, git_dir)
     quoted_cmd = " ".join(shlex.quote(part) for part in forge_cmd)
-    ingest_args = f"add --from-git {shlex.quote(repo_posix)} --limit 1"
+    run_args = "hook run . --detach"
     if project:
-        ingest_args += f" --project {shlex.quote(project)}"
+        run_args += f" --project {shlex.quote(project)}"
 
     lines = [
         _START_MARKER,
-        "(",
-        f"  LOCK_FILE={shlex.quote(lock_posix)}",
-        "  NOW_TS=$(date +%s 2>/dev/null || echo 0)",
-        '  if [ -f "$LOCK_FILE" ]; then',
-        '    LOCK_TS=$(stat -c %Y "$LOCK_FILE" 2>/dev/null '
-        '|| stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)',
-        "    AGE=$((NOW_TS - LOCK_TS))",
-        '    if [ "$AGE" -ge 0 ] && [ "$AGE" -lt 60 ]; then',
-        '      LOCK_PID=$(cat "$LOCK_FILE" 2>/dev/null || echo "")',
-        '      if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then',
-        "        exit 0",
-        "      fi",
-        "    fi",
-        '    rm -f "$LOCK_FILE"',
-        "  fi",
-        "  trap 'rm -f \"$LOCK_FILE\"' EXIT INT TERM",
-        '  echo $$ > "$LOCK_FILE"',
-        f"  {quoted_cmd} {ingest_args}",
-        ") </dev/null >/dev/null 2>&1 &",
+        f"{quoted_cmd} {run_args} </dev/null >/dev/null 2>&1 || true",
         _END_MARKER,
     ]
     return "\n".join(lines)
+
+
+def launch_detached_hook_worker(
+    repo_path: Path | str,
+    *,
+    project: str | None = None,
+    home_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> int:
+    """Spawn a detached Python worker running `forge hook run` and return its PID."""
+    resolved_repo = normalize_hook_repo_path(repo_path)
+    resolved_home = normalize_hook_path(home_dir) if home_dir is not None else None
+    resolved_db = normalize_hook_path(db_path) if db_path is not None else None
+
+    cmd = [sys.executable, "-m", "forge.cli"]
+    if resolved_home is not None:
+        cmd.extend(["--home", str(resolved_home)])
+    if resolved_db is not None:
+        cmd.extend(["--db", str(resolved_db)])
+    cmd.extend(["hook", "run", str(resolved_repo)])
+    if project:
+        cmd.extend(["--project", project])
+
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(resolved_repo if resolved_repo.exists() else Path.cwd()),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        detached_flag = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_group_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        popen_kwargs["creationflags"] = detached_flag | new_group_flag
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+        return proc.pid
+    except Exception as exc:
+        repo_label = project or resolved_repo.name or str(resolved_repo)
+        append_hook_log(
+            resolved_home,
+            f"ERROR spawning detached hook worker repo={repo_label}: {exc}\n"
+            f"{traceback.format_exc()}",
+        )
+        raise
+
+
+def normalize_hook_repo_path(repo_path: Path | str) -> Path:
+    """Resolve hook repository path cleanly (treating `.` and `/c/...` safely)."""
+    return normalize_hook_path(repo_path)
+
+
+def run_hook_ingest(
+    repo_path: Path | str,
+    *,
+    project: str | None = None,
+    home_dir: Path | None = None,
+    db_path: Path | None = None,
+    stale_seconds: int = 60,
+) -> bool:
+    """Execute locked single-commit git ingestion in the worker process, logging errors."""
+    resolved_input = normalize_hook_repo_path(repo_path)
+    resolved_home = normalize_hook_path(home_dir) if home_dir is not None else None
+    resolved_db = normalize_hook_path(db_path) if db_path is not None else None
+    repo_label = project or resolved_input.name or str(resolved_input)
+
+    try:
+        repo_root, git_dir = _resolve_git_paths(resolved_input)
+        repo_label = project or repo_root.name
+    except Exception as exc:
+        append_hook_log(
+            resolved_home,
+            f"ERROR resolving repository repo={repo_label}: {exc}\n{traceback.format_exc()}",
+        )
+        return False
+
+    lock_file = git_dir / "forge-hook.lock"
+    if not _acquire_hook_lock(lock_file, stale_seconds=stale_seconds):
+        return False
+
+    try:
+        from forge.config import load_config
+        from forge.services.memory_service import MemoryService
+
+        cfg = load_config(home_dir=resolved_home, db_path=resolved_db)
+        resolved_home = cfg.resolved_home()
+        svc = MemoryService(cfg)
+        svc.ingest_git(repo_root, project=project, limit=1)
+        return True
+    except Exception as exc:
+        append_hook_log(
+            resolved_home,
+            f"ERROR ingesting hook commit repo={repo_label}: {exc}\n{traceback.format_exc()}",
+        )
+        return False
+    finally:
+        try:
+            lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def install_git_hook(

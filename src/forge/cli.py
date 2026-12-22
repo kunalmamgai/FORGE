@@ -6,14 +6,15 @@ import json
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 import typer
-import uvicorn
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from forge import __version__
 from forge.config import ForgeConfig, load_config, save_config
 from forge.db.models import (
     EntityKind,
@@ -24,24 +25,15 @@ from forge.db.models import (
     SourceType,
     Visibility,
 )
-from forge.ingest.hooks import install_git_hook, uninstall_git_hook
-from forge.ingest.markdown import (
-    _format_artifact_citation,
-    export_memories_json,
-    export_memories_markdown,
-    import_markdown_path,
+from forge.ingest.hooks import (
+    install_git_hook,
+    launch_detached_hook_worker,
+    run_hook_ingest,
+    uninstall_git_hook,
 )
-from forge.ingest.normalize import (
-    ParsedMemoryDraft,
-    parse_evidence_spec,
-    parse_markdown_memory,
-    render_editor_template,
-    render_memory_markdown,
-)
-from forge.mcp_server.server import create_mcp_server
-from forge.retrieval.search import SearchFilters, parse_time_filter
-from forge.services.eval import run_eval_file
-from forge.services.memory_service import MemoryService
+
+if TYPE_CHECKING:
+    from forge.services.memory_service import MemoryService
 
 app = typer.Typer(
     name="forge",
@@ -56,6 +48,8 @@ console = Console()
 
 
 def _parse_cli_time(value: str | None, *, end_of_day: bool = False) -> datetime | None:
+    from forge.retrieval.search import parse_time_filter
+
     try:
         return parse_time_filter(value, end_of_day=end_of_day)
     except ValueError as exc:
@@ -72,18 +66,35 @@ class _CLIState:
         return load_config(home_dir=self.home_dir, db_path=self.db_path)
 
     def get_service(self) -> MemoryService:
+        from forge.services.memory_service import MemoryService
+
         return MemoryService(self.get_config())
 
 
 _state = _CLIState()
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"forge {__version__}")
+        raise typer.Exit(code=0)
+
+
 @app.callback()
 def main_callback(
     home: Path | None = typer.Option(None, "--home", help="Override Forge home directory."),
     db: Path | None = typer.Option(None, "--db", help="Override SQLite database path."),
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show Forge version and exit.",
+    ),
 ) -> None:
     """Configure shared home and database paths."""
+    _ = version
     _state.home_dir = home
     _state.db_path = db
 
@@ -95,6 +106,8 @@ def init(
     ),
 ) -> None:
     """Initialize Forge local directory, config.toml, and SQLite database."""
+    from forge.services.memory_service import MemoryService
+
     cfg = _state.get_config()
     cfg_path = save_config(cfg, overwrite=force_config)
     svc = MemoryService(cfg)
@@ -140,7 +153,7 @@ def add(
         Outcome.UNKNOWN.value,
         "--outcome",
         "-o",
-        help="solved|ongoing|failed|abandoned|learned|unknown",
+        help="solved|partial|ongoing|failed|abandoned|learned|unknown",
     ),
     difficulty: int | None = typer.Option(
         None, "--difficulty", "-d", min=1, max=5, help="Difficulty 1-5."
@@ -193,6 +206,8 @@ def add(
         return
 
     if from_md is not None:
+        from forge.ingest.markdown import import_markdown_path
+
         if not from_md.exists():
             console.print(f"[red]Path not found:[/red] {from_md}")
             raise typer.Exit(code=1)
@@ -211,6 +226,13 @@ def add(
             f"[green]Markdown import complete:[/green] imported={imported}, deduplicated={deduped}"
         )
         return
+
+    from forge.ingest.normalize import (
+        ParsedMemoryDraft,
+        parse_evidence_spec,
+        parse_markdown_memory,
+        render_editor_template,
+    )
 
     if content is None and not title:
         template = render_editor_template(memory_type=memory_type, project=project)
@@ -275,12 +297,17 @@ def search(
     limit: int = typer.Option(10, "--limit", "-k", min=1, max=50),
     mode: str = typer.Option("hybrid", "--mode", help="hybrid|fts|vector"),
     explain: bool = typer.Option(
-        False, "--explain", help="Show FTS/vector/recency/type/superseded score breakdown."
+        False,
+        "--explain",
+        help="Show FTS/vector/similarity/exact/recency/type/superseded score breakdown.",
     ),
     include_sensitive: bool = typer.Option(False, "--include-sensitive"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Search memories using hybrid FTS5 + vector + recency + importance ranking."""
+    from forge.ingest.markdown import _format_artifact_citation
+    from forge.retrieval.search import SearchFilters
+
     svc = _state.get_service()
     since_dt = _parse_cli_time(since)
     until_dt = _parse_cli_time(until, end_of_day=True)
@@ -343,9 +370,12 @@ def search(
         if explain:
             bd = hit.breakdown
             sup_info = f" sup={bd.superseded_penalty}" if bd.superseded_by else ""
+            sim_info = f",sim={bd.vec_similarity}" if bd.vec_similarity is not None else ""
+            exact_info = f" exact={bd.exact_match_boost}" if bd.exact_match_boost else ""
             desc += (
-                f"\n[blue]fts={bd.fts_score}(#{bd.fts_rank}) vec={bd.vec_score}(#{bd.vec_rank}) "
-                f"rec={bd.recency_score} imp={bd.importance_score} "
+                f"\n[blue]fts={bd.fts_score}(#{bd.fts_rank}) "
+                f"vec={bd.vec_score}(#{bd.vec_rank}{sim_info}) "
+                f"rec={bd.recency_score} imp={bd.importance_score}{exact_info} "
                 f"type={bd.type_multiplier}{sup_info}[/blue]"
             )
         table.add_row(
@@ -398,6 +428,8 @@ def ask(
 @app.command()
 def show(memory_id: str = typer.Argument(..., help="Memory ID to inspect.")) -> None:
     """Show full details, reflection, linked artifacts, entities, and links for a memory."""
+    from forge.ingest.markdown import _format_artifact_citation
+
     svc = _state.get_service()
     item = svc.get_memory(memory_id)
     if item is None:
@@ -451,6 +483,9 @@ def show(memory_id: str = typer.Argument(..., help="Memory ID to inspect.")) -> 
 @app.command()
 def edit(memory_id: str = typer.Argument(..., help="Memory ID to edit in $EDITOR.")) -> None:
     """Open an existing memory as YAML-frontmatter Markdown in $EDITOR and update it."""
+    from forge.ingest.markdown import _format_artifact_citation
+    from forge.ingest.normalize import parse_markdown_memory, render_memory_markdown
+
     svc = _state.get_service()
     item = svc.get_memory(memory_id)
     if item is None:
@@ -699,6 +734,8 @@ def export_cmd(
     include_drafts: bool = typer.Option(False, "--include-drafts"),
 ) -> None:
     """Export memories and evidence graph to Markdown or JSON."""
+    from forge.ingest.markdown import export_memories_json, export_memories_markdown
+
     svc = _state.get_service()
     if fmt == "json":
         text, count = export_memories_json(
@@ -781,6 +818,8 @@ def eval_cmd(
     dataset: Path = typer.Argument(..., help="Path to JSON evaluation question set."),
 ) -> None:
     """Evaluate retrieval Hit@5, Hit@10, MRR, and latency on a personal test set."""
+    from forge.services.eval import run_eval_file
+
     if not dataset.exists():
         console.print(f"[red]Dataset not found:[/red] {dataset}")
         raise typer.Exit(code=1)
@@ -810,6 +849,8 @@ def serve(
         cfg.server = cfg.server.model_validate({"host": host, "port": port or cfg.server.port})
     elif port is not None:
         cfg.server.port = port
+
+    import uvicorn
 
     from forge.api.app import create_app
 
@@ -858,6 +899,33 @@ def hook_uninstall(
         console.print(f"[yellow]Removed Forge post-commit hook[/yellow] from {res.repo_root}")
 
 
+@hook_app.command("run")
+def hook_run(
+    repo_path: Path = typer.Argument(Path("."), help="Path to git repository."),
+    project: str | None = typer.Option(None, "--project", "-p", help="Override project name."),
+    detach: bool = typer.Option(
+        False,
+        "--detach",
+        help="Spawn a detached background worker process and exit immediately.",
+    ),
+) -> None:
+    """Run git hook ingestion (spawning a detached worker when `--detach` is passed)."""
+    if detach:
+        launch_detached_hook_worker(
+            repo_path,
+            project=project,
+            home_dir=_state.home_dir,
+            db_path=_state.db_path,
+        )
+        return
+    run_hook_ingest(
+        repo_path,
+        project=project,
+        home_dir=_state.home_dir,
+        db_path=_state.db_path,
+    )
+
+
 @entity_app.command("merge")
 def entity_merge(
     from_name: str = typer.Argument(..., help="Duplicate entity name to merge from and delete."),
@@ -886,6 +954,8 @@ def entity_merge(
 @app.command()
 def mcp() -> None:
     """Run the Forge MCP server over stdio."""
+    from forge.mcp_server.server import create_mcp_server
+
     cfg = _state.get_config()
     server = create_mcp_server(config=cfg)
     server.run(transport="stdio")

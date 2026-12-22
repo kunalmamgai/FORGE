@@ -11,7 +11,15 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from forge.cli import app
-from forge.ingest.hooks import install_git_hook, resolve_forge_command, uninstall_git_hook
+from forge.ingest.hooks import (
+    append_hook_log,
+    install_git_hook,
+    launch_detached_hook_worker,
+    resolve_forge_command,
+    resolve_hook_log_path,
+    run_hook_ingest,
+    uninstall_git_hook,
+)
 
 runner = CliRunner()
 
@@ -48,16 +56,17 @@ def test_hook_install_preserves_existing_and_uses_posix_hardening(tmp_path: Path
     script = raw_bytes.decode("utf-8")
     assert "echo user-hook-ran" in script
     assert "# >>> forge-post-commit >>>" in script
-    assert "</dev/null >/dev/null 2>&1 &" in script
-    assert "forge-hook.lock" in script
-    assert "60" in script  # 60s stale-lock check
-    assert "trap 'rm -f \"$LOCK_FILE\"' EXIT INT TERM" in script
+    assert "hook run . --detach" in script
+    assert "--project hook-proj" in script or "--project 'hook-proj'" in script
+    assert "</dev/null >/dev/null 2>&1 || true" in script
 
     cmd_parts = resolve_forge_command(home_dir=home, db_path=db)
     assert cmd_parts[0] in script
     if os.name == "nt":
         assert not cmd_parts[0].startswith("C:\\")
-        assert cmd_parts[0].startswith("/")
+        assert "/c/" not in script.lower()
+        assert "/d/" not in script.lower()
+        assert ":/" in cmd_parts[0]  # Native forward-slash path safe under MSYS_NO_PATHCONV=1
 
     # Re-installing must not duplicate the Forge block
     install_git_hook(repo, project="hook-proj", home_dir=home, db_path=db)
@@ -130,3 +139,60 @@ def test_cli_hook_install_and_non_blocking_git_commit_execution(tmp_path: Path) 
 
     uninst = runner.invoke(app, ["hook", "uninstall", str(repo)])
     assert uninst.exit_code == 0
+
+
+def test_detached_hook_worker_lock_and_hook_log_cap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "worker-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    home = tmp_path / ".forge_worker_home"
+    db = home / "forge.db"
+
+    captured_calls: list[dict] = []
+
+    class _FakeProc:
+        pid = 4242
+
+    def _fake_popen(cmd, **kwargs):  # noqa: ANN001, ANN202
+        captured_calls.append({"cmd": cmd, "kwargs": kwargs})
+        return _FakeProc()
+
+    monkeypatch.setattr("forge.ingest.hooks.subprocess.Popen", _fake_popen)
+    pid = launch_detached_hook_worker(repo, project="demo-proj", home_dir=home, db_path=db)
+    assert pid == 4242
+    assert len(captured_calls) == 1
+    kw = captured_calls[0]["kwargs"]
+    assert kw["stdin"] == subprocess.DEVNULL
+    assert kw["stdout"] == subprocess.DEVNULL
+    assert kw["stderr"] == subprocess.DEVNULL
+    assert kw["close_fds"] is True
+    if os.name == "nt":
+        assert kw["creationflags"] == (
+            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+    else:
+        assert kw["start_new_session"] is True
+
+    # Active lock owned by current live PID must skip duplicate concurrent hook execution
+    lock_file = repo / ".git" / "forge-hook.lock"
+    lock_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    assert run_hook_ingest(repo, home_dir=home, db_path=db) is False
+    assert lock_file.exists()
+    lock_file.unlink()
+
+    # Errors in hook worker must be logged to ~/.forge/hook.log with timestamp and repo name
+    missing_repo = tmp_path / "not-a-git-repo"
+    missing_repo.mkdir()
+    assert run_hook_ingest(missing_repo, project="broken-repo", home_dir=home, db_path=db) is False
+    log_path = resolve_hook_log_path(home)
+    assert log_path.exists()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "repo=broken-repo" in log_text
+    assert "ERROR" in log_text
+
+    # Hook log size cap truncates oversized logs cleanly
+    for idx in range(60):
+        append_hook_log(home, f"entry-{idx} " + ("x" * 120), max_bytes=1024)
+    assert log_path.stat().st_size <= 1024

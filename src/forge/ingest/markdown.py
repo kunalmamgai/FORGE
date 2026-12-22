@@ -39,6 +39,8 @@ def _format_artifact_citation(art: Artifact) -> str:
         return f"file:{art.external_id or art.uri}"
     if art.uri:
         return art.uri
+    if art.external_id and art.external_id.startswith(f"{art.kind}:"):
+        return art.external_id
     return f"{art.kind}:{art.external_id or art.id}"
 
 

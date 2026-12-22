@@ -56,6 +56,7 @@ class Visibility(StrEnum):
 
 class Outcome(StrEnum):
     SOLVED = "solved"
+    PARTIAL = "partial"
     ONGOING = "ongoing"
     FAILED = "failed"
     ABANDONED = "abandoned"

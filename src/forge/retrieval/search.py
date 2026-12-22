@@ -7,6 +7,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 
 import numpy as np
 from sqlmodel import Session, select
@@ -15,6 +16,7 @@ from forge.config import RetrievalConfig, canonicalize_entity_name
 from forge.db.engine import DatabaseManager, pack_vector, unpack_vector
 from forge.db.models import (
     Artifact,
+    ArtifactKind,
     Entity,
     EntityLinkStatus,
     Memory,
@@ -30,6 +32,7 @@ from forge.db.models import (
 from forge.providers.base import EmbeddingProvider, RerankerProvider
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]+")
+_EXACT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
 _RELATIVE_TIME_RE = re.compile(r"^\s*(\d+)\s*(min|h|d|w|mo|m|y)\s*$", re.IGNORECASE)
 _ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -129,15 +132,69 @@ class ScoreBreakdown:
 
     fts_rank: int | None = None
     vec_rank: int | None = None
+    vec_similarity: float | None = None
     fts_score: float = 0.0
     vec_score: float = 0.0
     recency_score: float = 0.0
     importance_score: float = 0.0
+    exact_match_boost: float = 0.0
     rerank_score: float | None = None
     type_multiplier: float = 1.0
     superseded_penalty: float = 1.0
     superseded_by: list[str] = field(default_factory=list)
     final_score: float = 0.0
+
+
+def _extract_exact_query_tokens(query: str) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Extract normalized SHA, path/basename, source_key, and explicit repo tokens."""
+    sha_tokens: set[str] = set()
+    path_tokens: set[str] = set()
+    source_key_tokens: set[str] = set()
+    explicit_repo_tokens: set[str] = set()
+
+    for raw in query.split():
+        cleaned = raw.strip("\"'`()[]{}<>,;!?")
+        if not cleaned:
+            continue
+        candidates = [cleaned]
+        stripped_dot = cleaned.rstrip(".")
+        if stripped_dot and stripped_dot != cleaned:
+            candidates.append(stripped_dot)
+
+        for cand in candidates:
+            low = cand.lower()
+            if _EXACT_SHA_RE.match(low):
+                sha_tokens.add(low)
+                continue
+            if low.startswith("git:"):
+                source_key_tokens.add(low)
+                parts = low.split(":", 2)
+                if len(parts) == 3 and _EXACT_SHA_RE.match(parts[2]):
+                    sha_tokens.add(parts[2])
+                continue
+            if ":" in low and not low.startswith(("http://", "https://")):
+                prefix, val = low.split(":", 1)
+                prefix = prefix.strip()
+                val = val.strip().replace("\\", "/")
+                if not val:
+                    continue
+                if prefix in {"commit", "sha"}:
+                    sha_part = val.split("@", 1)[-1]
+                    if _EXACT_SHA_RE.match(sha_part):
+                        sha_tokens.add(sha_part)
+                    else:
+                        path_tokens.add(val)
+                elif prefix == "repo":
+                    explicit_repo_tokens.add(val)
+                elif prefix in {"file", "pr", "pull_request", "issue", "url", "note"}:
+                    path_tokens.add(val)
+                continue
+
+            norm_path = low.replace("\\", "/")
+            if len(norm_path) >= 3:
+                path_tokens.add(norm_path)
+
+    return sha_tokens, path_tokens, source_key_tokens, explicit_repo_tokens
 
 
 @dataclass
@@ -214,11 +271,14 @@ class HybridRetriever:
         if mode in {"hybrid", "fts"}:
             fts_ranks = self._fts_search(query_stripped, eligible_map, limit=pool_size)
 
-        vec_ranks: dict[str, int] = {}
+        vec_results: dict[str, tuple[int, float]] = {}
         if mode in {"hybrid", "vector"} and self.embedding_provider.is_available:
-            vec_ranks = self._vector_search(query_stripped, eligible_map, limit=pool_size)
+            vec_results = self._vector_search(query_stripped, eligible_map, limit=pool_size)
 
-        candidate_ids = set(fts_ranks) | set(vec_ranks)
+        exact_match_ids = self._find_exact_artifact_matches(
+            query_stripped, eligible_map, active_filters
+        )
+        candidate_ids = set(fts_ranks) | set(vec_results) | exact_match_ids
         if not candidate_ids:
             # Substring fallback for non-tokenized symbols when FTS/vec yield nothing
             low_q = query_stripped.lower()
@@ -240,37 +300,62 @@ class HybridRetriever:
         now = datetime.now(UTC)
         k = max(self.config.rrf_k, 1)
         half_life = max(self.config.recency_half_life_days, 1.0)
+        min_sim = max(0.0, min(1.0, float(self.config.min_vector_similarity)))
+        sat_sim = min(1.0, max(0.70, min_sim + 0.30))
+        sim_span = max(sat_sim - min_sim, 0.01)
         superseded_map = self._load_superseded_by_map(list(candidate_ids))
         scored: list[tuple[Memory, float, ScoreBreakdown]] = []
 
         for mid in candidate_ids:
             mem = eligible_map[mid]
             f_rank = fts_ranks.get(mid)
-            v_rank = vec_ranks.get(mid)
+            v_entry = vec_results.get(mid)
+            v_rank = v_entry[0] if v_entry is not None else None
+            v_sim = v_entry[1] if v_entry is not None else None
+
             f_score = ((k + 1.0) / (k + f_rank)) if f_rank is not None else 0.0
-            v_score = ((k + 1.0) / (k + v_rank)) if v_rank is not None else 0.0
+            v_rrf = ((k + 1.0) / (k + v_rank)) if v_rank is not None else 0.0
+            if v_sim is not None:
+                sim_scale = min(1.0, 0.1 + 0.9 * max(0.0, v_sim - min_sim) / sim_span)
+                v_score = v_rrf * sim_scale
+            else:
+                v_score = 0.0
 
             age_days = max((now - _ensure_utc(mem.occurred_at)).total_seconds() / 86400.0, 0.0)
             recency_score = math.exp(-math.log(2.0) * age_days / half_life)
             importance_score = min(max(mem.importance * mem.confidence, 0.0), 1.0)
 
+            is_exact = mid in exact_match_ids
+            exact_boost = float(self.config.exact_match_boost) if is_exact else 0.0
+
+            meta_scale = 1.0
+            if mode == "hybrid" and fts_ranks and f_rank is None and not is_exact:
+                meta_scale = max(0.0, v_sim or 0.0)
+
             base_total = (
                 self.config.fts_weight * f_score
                 + self.config.vector_weight * v_score
-                + self.config.recency_weight * recency_score
-                + self.config.importance_weight * importance_score
+                + meta_scale
+                * (
+                    self.config.recency_weight * recency_score
+                    + self.config.importance_weight * importance_score
+                )
+                + exact_boost
             )
             superseding_ids = superseded_map.get(mid, [])
             penalty = self.config.superseded_multiplier if superseding_ids else 1.0
-            type_mult = float(self.config.type_multipliers.get(mem.type, 1.0))
+            raw_type_mult = float(self.config.type_multipliers.get(mem.type, 1.0))
+            type_mult = max(raw_type_mult, 1.0) if is_exact else raw_type_mult
             total = base_total * penalty * type_mult
             breakdown = ScoreBreakdown(
                 fts_rank=f_rank,
                 vec_rank=v_rank,
+                vec_similarity=round(v_sim, 4) if v_sim is not None else None,
                 fts_score=round(f_score, 4),
                 vec_score=round(v_score, 4),
                 recency_score=round(recency_score, 4),
                 importance_score=round(importance_score, 4),
+                exact_match_boost=round(exact_boost, 4),
                 type_multiplier=round(type_mult, 4),
                 superseded_penalty=penalty,
                 superseded_by=superseding_ids,
@@ -356,6 +441,108 @@ class HybridRetriever:
 
             return rows
 
+    def _find_exact_artifact_matches(
+        self,
+        query: str,
+        eligible_map: dict[str, Memory],
+        filters: SearchFilters,
+    ) -> set[str]:
+        """Match exact/prefix SHA, file path/basename, or source_key across eligible rows."""
+        if not eligible_map:
+            return set()
+
+        sha_tokens, path_tokens, source_key_tokens, explicit_repo_tokens = (
+            _extract_exact_query_tokens(query)
+        )
+        if not (sha_tokens or path_tokens or source_key_tokens or explicit_repo_tokens):
+            return set()
+
+        matched: set[str] = set()
+        eligible_ids = list(eligible_map.keys())
+
+        for mid, mem in eligible_map.items():
+            if mem.deleted_at is not None:
+                continue
+            if mem.source_key:
+                s_low = mem.source_key.strip().lower()
+                if s_low in source_key_tokens:
+                    matched.add(mid)
+                    continue
+                if s_low.startswith("git:") and sha_tokens:
+                    parts = s_low.split(":", 2)
+                    if len(parts) == 3 and any(parts[2].startswith(tok) for tok in sha_tokens):
+                        matched.add(mid)
+                        continue
+            if mem.source_uri and sha_tokens:
+                uri_low = mem.source_uri.strip().lower()
+                if "@" in uri_low:
+                    sha_tail = uri_low.rsplit("@", 1)[-1]
+                    if any(sha_tail.startswith(tok) for tok in sha_tokens):
+                        matched.add(mid)
+
+        with Session(self.db.engine) as sess:
+            stmt = (
+                select(MemoryArtifact.memory_id, Artifact)
+                .join(Artifact, Artifact.id == MemoryArtifact.artifact_id)
+                .join(Memory, Memory.id == MemoryArtifact.memory_id)
+                .where(
+                    MemoryArtifact.memory_id.in_(eligible_ids),
+                    Memory.deleted_at.is_(None),
+                )
+            )
+            if filters.statuses:
+                stmt = stmt.where(Memory.status.in_(list(filters.statuses)))
+            if filters.visibilities:
+                stmt = stmt.where(Memory.visibility.in_(list(filters.visibilities)))
+            if filters.project:
+                stmt = stmt.where(Memory.project == filters.project)
+            rows = sess.exec(stmt).all()
+
+        for mid, art in rows:
+            if mid in matched:
+                continue
+            if art.kind == ArtifactKind.REPO.value:
+                if explicit_repo_tokens:
+                    candidates = {
+                        v.strip().lower() for v in (art.repo, art.external_id, art.uri) if v
+                    }
+                    if candidates & explicit_repo_tokens or {
+                        f"repo:{r}" for r in explicit_repo_tokens
+                    } & candidates:
+                        matched.add(mid)
+                continue
+
+            if sha_tokens:
+                if art.sha and any(art.sha.lower().startswith(tok) for tok in sha_tokens):
+                    matched.add(mid)
+                    continue
+                if art.kind == ArtifactKind.COMMIT.value and art.external_id:
+                    ext_low = art.external_id.strip().lower()
+                    if any(ext_low.startswith(tok) for tok in sha_tokens):
+                        matched.add(mid)
+                        continue
+
+            if path_tokens:
+                for raw_val in (art.external_id, art.uri):
+                    if not raw_val:
+                        continue
+                    norm_val = raw_val.strip().replace("\\", "/").lower()
+                    base_val = PurePosixPath(norm_val).name
+                    for tok in path_tokens:
+                        if norm_val == tok:
+                            matched.add(mid)
+                            break
+                        if "/" in tok and norm_val.endswith(f"/{tok}"):
+                            matched.add(mid)
+                            break
+                        if "/" not in tok and base_val == tok:
+                            matched.add(mid)
+                            break
+                    if mid in matched:
+                        break
+
+        return matched
+
     def _fts_search(
         self, query: str, eligible_map: dict[str, Memory], limit: int
     ) -> dict[str, int]:
@@ -391,7 +578,7 @@ class HybridRetriever:
 
     def _vector_search(
         self, query: str, eligible_map: dict[str, Memory], limit: int
-    ) -> dict[str, int]:
+    ) -> dict[str, tuple[int, float]]:
         try:
             q_vec = self.embedding_provider.embed_query(query)
         except Exception:
@@ -399,7 +586,11 @@ class HybridRetriever:
         if not q_vec:
             return {}
 
-        # Primary: sqlite-vec virtual table when dimension matches active index
+        min_sim = max(0.0, min(1.0, float(self.config.min_vector_similarity)))
+
+        # Primary: sqlite-vec virtual table when dimension matches active index.
+        # Note: database/engine.py creates memories_vec with distance_metric=cosine
+        # where distance = 1.0 - cosine_similarity (0.0 ideal, 1.0 orthogonal, 2.0 opposite).
         active_dim = self.db.get_meta("active_vector_dim")
         active_model = self.db.get_meta("active_embedding_model")
         if (
@@ -422,20 +613,21 @@ class HybridRetriever:
                               AND k = ?
                             ORDER BY distance;
                             """,
-                            (pack_vector(q_vec), max(limit * 3, 60)),
+                            (pack_vector(q_vec), max(limit * 5, 100)),
                         ).fetchall()
-                        ranks: dict[str, int] = {}
+                        results: dict[str, tuple[int, float]] = {}
                         idx = 1
                         for row in rows:
                             mid = row["memory_id"]
-                            if float(row["distance"]) > 0.92:
+                            sim = max(-1.0, min(1.0, 1.0 - float(row["distance"])))
+                            if sim < min_sim:
                                 continue
-                            if mid in eligible_map and mid not in ranks:
-                                ranks[mid] = idx
+                            if mid in eligible_map and mid not in results:
+                                results[mid] = (idx, sim)
                                 idx += 1
                                 if idx > limit:
                                     break
-                        return ranks
+                        return results
                     except Exception:
                         pass
 
@@ -457,12 +649,12 @@ class HybridRetriever:
         for row in emb_rows:
             v_arr = np.array(unpack_vector(row.vector_blob), dtype=np.float32)
             v_norm = float(np.linalg.norm(v_arr)) or 1.0
-            cos = float(np.dot(q_arr, v_arr) / (q_norm * v_norm))
-            if cos >= 0.08:
+            cos = max(-1.0, min(1.0, float(np.dot(q_arr, v_arr) / (q_norm * v_norm))))
+            if cos >= min_sim:
                 sims.append((row.memory_id, cos))
 
         sims.sort(key=lambda item: item[1], reverse=True)
-        return {mid: idx + 1 for idx, (mid, _sim) in enumerate(sims[:limit])}
+        return {mid: (idx + 1, sim) for idx, (mid, sim) in enumerate(sims[:limit])}
 
     def _load_superseded_by_map(self, target_ids: list[str]) -> dict[str, list[str]]:
         """Map superseded memory IDs -> active superseding memory IDs."""
