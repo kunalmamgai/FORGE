@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from sqlalchemy.exc import IntegrityError
@@ -197,6 +198,21 @@ class SearchActivityItem:
     top_result_has_evidence: bool
     created_at: datetime
     returned_memories: list[dict[str, str | None]] = field(default_factory=list)
+
+
+@dataclass
+class EntityListItem:
+    """Graph entity with associated active memory count."""
+
+    id: str
+    kind: str
+    name: str
+    canonical_name: str
+    aliases: list[str]
+    memory_count: int
+
+
+_UNSET = object()
 
 
 class MemoryService:
@@ -532,6 +548,217 @@ class MemoryService:
             )
             mem_status = mem.status
 
+        if mem_status == MemoryStatus.APPROVED.value:
+            self.db.sync_memory_fts(memory_id)
+            if old_hash != c_hash or missing_embedding:
+                self._embed_single_memory(memory_id, normalized, c_hash)
+        else:
+            self.db.delete_memory_fts(memory_id)
+            self.db.delete_vec_embedding(memory_id)
+
+        hydrated = self.get_memory(memory_id)
+        assert hydrated is not None
+        return AddMemoryResult(hydrated=hydrated, redacted_counts=red_counts, deduplicated=False)
+
+    def patch_memory(
+        self,
+        memory_id: str,
+        *,
+        title: Any = _UNSET,
+        raw_content: Any = _UNSET,
+        memory_type: Any = _UNSET,
+        project: Any = _UNSET,
+        summary: Any = _UNSET,
+        what_happened: Any = _UNSET,
+        fix: Any = _UNSET,
+        lesson: Any = _UNSET,
+        outcome: Any = _UNSET,
+        difficulty: Any = _UNSET,
+        visibility: Any = _UNSET,
+        tags: Any = _UNSET,
+        technologies: Any = _UNSET,
+        evidence: Any = _UNSET,
+        entity_source: str = "manual",
+    ) -> AddMemoryResult:
+        """Apply partial edits to a Memory, redact, and sync indexes when approved."""
+        red_counts: dict[str, int] = {}
+
+        def _redact_field(value: str | None) -> str | None:
+            if value is None:
+                return None
+            res = self.redactor.redact(value)
+            for k, v in res.redacted_counts.items():
+                red_counts[k] = red_counts.get(k, 0) + v
+            return res.text
+
+        if memory_type is not _UNSET and memory_type not in {t.value for t in MemoryType}:
+            raise ValueError(f"Invalid memory type '{memory_type}'.")
+        if outcome is not _UNSET and outcome not in {o.value for o in Outcome}:
+            raise ValueError(f"Invalid outcome '{outcome}'.")
+        if visibility is not _UNSET and visibility not in {v.value for v in Visibility}:
+            raise ValueError(f"Invalid visibility '{visibility}'.")
+
+        with self.db.session() as sess:
+            mem = sess.get(Memory, memory_id)
+            if mem is None or mem.deleted_at is not None:
+                raise KeyError(f"Memory '{memory_id}' not found.")
+
+            old_hash = mem.content_hash
+            missing_embedding = mem.embedding_id is None
+            entity_status = (
+                EntityLinkStatus.PROPOSED.value
+                if mem.status == MemoryStatus.DRAFT.value
+                else EntityLinkStatus.CONFIRMED.value
+            )
+
+            if title is not _UNSET:
+                cleaned_title = _redact_field(str(title).strip()) if title is not None else ""
+                if not cleaned_title:
+                    raise ValueError("Title cannot be empty.")
+                mem.title = cleaned_title
+            if raw_content is not _UNSET:
+                cleaned_raw = (
+                    _redact_field(str(raw_content).strip()) if raw_content is not None else ""
+                )
+                mem.raw_content = cleaned_raw or mem.title
+            if memory_type is not _UNSET and memory_type is not None:
+                mem.type = str(memory_type)
+            if project is not _UNSET:
+                mem.project = project.strip() or None if isinstance(project, str) else None
+            if summary is not _UNSET:
+                mem.summary = _redact_field(summary)
+            if what_happened is not _UNSET:
+                mem.what_happened = _redact_field(what_happened)
+            if fix is not _UNSET:
+                mem.fix = _redact_field(fix)
+            if lesson is not _UNSET:
+                mem.lesson = _redact_field(lesson)
+            if outcome is not _UNSET and outcome is not None:
+                mem.outcome = str(outcome)
+            if difficulty is not _UNSET:
+                mem.difficulty = difficulty
+            if visibility is not _UNSET and visibility is not None:
+                mem.visibility = str(visibility)
+            if tags is not _UNSET:
+                mem.set_tags(list(tags or []))
+
+            if project is not _UNSET:
+                proj_links = list(
+                    sess.exec(
+                        select(MemoryEntity)
+                        .join(Entity, Entity.id == MemoryEntity.entity_id)
+                        .where(
+                            MemoryEntity.memory_id == mem.id,
+                            Entity.kind == EntityKind.PROJECT.value,
+                            MemoryEntity.relation == EntityRelation.CONTRIBUTED_TO.value,
+                        )
+                    ).all()
+                )
+                for old_proj_link in proj_links:
+                    sess.delete(old_proj_link)
+                sess.flush()
+                if mem.project:
+                    proj_ent = self._get_or_create_entity(
+                        sess, EntityKind.PROJECT.value, mem.project
+                    )
+                    if (
+                        sess.get(
+                            MemoryEntity,
+                            (mem.id, proj_ent.id, EntityRelation.CONTRIBUTED_TO.value),
+                        )
+                        is None
+                    ):
+                        sess.add(
+                            MemoryEntity(
+                                memory_id=mem.id,
+                                entity_id=proj_ent.id,
+                                relation=EntityRelation.CONTRIBUTED_TO.value,
+                                status=entity_status,
+                                source=entity_source,
+                            )
+                        )
+
+            if evidence is not _UNSET:
+                for old_art in sess.exec(
+                    select(MemoryArtifact).where(MemoryArtifact.memory_id == mem.id)
+                ).all():
+                    sess.delete(old_art)
+                sess.flush()
+                for spec in evidence or []:
+                    art = self._get_or_create_artifact(sess, spec)
+                    if sess.get(MemoryArtifact, (mem.id, art.id)) is None:
+                        sess.add(
+                            MemoryArtifact(memory_id=mem.id, artifact_id=art.id, role="evidence")
+                        )
+
+            if technologies is not _UNSET:
+                tech_links = list(
+                    sess.exec(
+                        select(MemoryEntity)
+                        .join(Entity, Entity.id == MemoryEntity.entity_id)
+                        .where(
+                            MemoryEntity.memory_id == mem.id,
+                            Entity.kind == EntityKind.TECHNOLOGY.value,
+                        )
+                    ).all()
+                )
+                for old_t in tech_links:
+                    sess.delete(old_t)
+                sess.flush()
+                tech_relation = (
+                    EntityRelation.FIXED.value
+                    if mem.type == MemoryType.BUG.value
+                    else EntityRelation.USED.value
+                )
+                for tech in technologies or []:
+                    cleaned = str(tech).strip()
+                    if not cleaned:
+                        continue
+                    t_ent = self._get_or_create_entity(sess, EntityKind.TECHNOLOGY.value, cleaned)
+                    if sess.get(MemoryEntity, (mem.id, t_ent.id, tech_relation)) is None:
+                        sess.add(
+                            MemoryEntity(
+                                memory_id=mem.id,
+                                entity_id=t_ent.id,
+                                relation=tech_relation,
+                                status=entity_status,
+                                source=entity_source,
+                            )
+                        )
+                tech_names = [str(t).strip() for t in (technologies or []) if str(t).strip()]
+            else:
+                tech_names = list(
+                    sess.exec(
+                        select(Entity.name)
+                        .join(MemoryEntity, MemoryEntity.entity_id == Entity.id)
+                        .where(
+                            MemoryEntity.memory_id == mem.id,
+                            Entity.kind == EntityKind.TECHNOLOGY.value,
+                        )
+                    ).all()
+                )
+
+            normalized = normalize_memory_text(
+                title=mem.title,
+                raw_content=mem.raw_content,
+                project=mem.project,
+                summary=mem.summary,
+                what_happened=mem.what_happened,
+                fix=mem.fix,
+                lesson=mem.lesson,
+                tags=mem.tags,
+                technologies=tech_names,
+            )
+            c_hash = compute_content_hash(normalized, mem.project)
+            mem.normalized_text = normalized
+            mem.content_hash = c_hash
+            mem.updated_at = datetime.now(UTC)
+            if old_hash != c_hash or mem.status != MemoryStatus.APPROVED.value:
+                mem.embedding_id = None
+            sess.add(mem)
+            mem_status = mem.status
+
+        # Only sync FTS5 and memories_vec after ORM commit, and never embed drafts.
         if mem_status == MemoryStatus.APPROVED.value:
             self.db.sync_memory_fts(memory_id)
             if old_hash != c_hash or missing_embedding:
@@ -1802,3 +2029,35 @@ class MemoryService:
                 )
             )
         return items
+
+    def list_entities(self, *, kind: str | None = None) -> list[EntityListItem]:
+        """List graph entities with their distinct active non-deleted memory counts."""
+        with Session(self.db.engine) as sess:
+            ent_stmt = select(Entity)
+            if kind:
+                ent_stmt = ent_stmt.where(Entity.kind == kind)
+            entities = list(sess.exec(ent_stmt).all())
+            links = list(
+                sess.exec(
+                    select(MemoryEntity.entity_id, MemoryEntity.memory_id)
+                    .join(Memory, Memory.id == MemoryEntity.memory_id)
+                    .where(Memory.deleted_at.is_(None))
+                ).all()
+            )
+        mem_ids_by_ent: dict[str, set[str]] = {}
+        for eid, mid in links:
+            mem_ids_by_ent.setdefault(eid, set()).add(mid)
+
+        results = [
+            EntityListItem(
+                id=ent.id,
+                kind=ent.kind,
+                name=ent.name,
+                canonical_name=ent.canonical_name,
+                aliases=ent.aliases,
+                memory_count=len(mem_ids_by_ent.get(ent.id, set())),
+            )
+            for ent in entities
+        ]
+        results.sort(key=lambda item: (-item.memory_count, item.kind, item.name.lower()))
+        return results

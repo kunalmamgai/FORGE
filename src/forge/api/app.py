@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
@@ -15,16 +17,25 @@ from sqlmodel import Session, select
 from forge import __version__
 from forge.config import ForgeConfig, load_config
 from forge.db.models import Memory, MemoryStatus, MemoryType, Outcome, SourceType, Visibility
+from forge.ingest.hooks import (
+    inspect_git_hook,
+    install_git_hook,
+    normalize_hook_repo_path,
+    resolve_hook_log_path,
+)
 from forge.ingest.markdown import export_memories_json, export_memories_markdown
 from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
-from forge.retrieval.search import SearchFilters, parse_time_filter
-from forge.services.memory_service import HydratedMemory, MemoryService
+from forge.providers.embeddings import NullEmbeddingProvider
+from forge.retrieval.search import HybridRetriever, SearchFilters, parse_time_filter
+from forge.services.eval import EvalReport, run_eval_file
+from forge.services.memory_service import _UNSET, HydratedMemory, MemoryService
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 class MemoryPayloadRequest(BaseModel):
-    """Payload to create or update a memory via the local REST API."""
+    """Payload to create or replace a memory via the local REST API."""
 
     title: str
     raw_content: str
@@ -41,6 +52,25 @@ class MemoryPayloadRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     technologies: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
+
+
+class MemoryPatchRequest(BaseModel):
+    """Partial update payload for `PATCH /api/memories/{memory_id}`."""
+
+    title: str | None = None
+    raw_content: str | None = None
+    type: str | None = None
+    project: str | None = None
+    summary: str | None = None
+    what_happened: str | None = None
+    fix: str | None = None
+    lesson: str | None = None
+    outcome: str | None = None
+    difficulty: int | None = Field(default=None, ge=1, le=5)
+    visibility: str | None = None
+    tags: list[str] | None = None
+    technologies: list[str] | None = None
+    evidence: list[str] | None = None
 
 
 class AskRequest(BaseModel):
@@ -62,11 +92,109 @@ class LinkRequest(BaseModel):
     note: str | None = None
 
 
+class MemoryLinkCreateRequest(BaseModel):
+    """Payload for `POST /api/memories/{memory_id}/links`."""
+
+    target_id: str
+    relation: str = "relates_to"
+    note: str | None = None
+
+
+class RepairRequest(BaseModel):
+    """Payload for `POST /api/ops/repair`."""
+
+    dry_run: bool = False
+
+
+class BackupRequest(BaseModel):
+    """Payload for `POST /api/ops/backup`."""
+
+    out_dir: str | None = None
+    include_sensitive: bool = False
+
+
+class EvalRequest(BaseModel):
+    """Payload for `POST /api/ops/eval`."""
+
+    eval_path: str | None = None
+    compare_fts: bool = True
+
+
+class HookInstallRequest(BaseModel):
+    """Payload for `POST /api/hooks/install`."""
+
+    repo_path: str
+    project: str | None = None
+
+
+class EntityMergeRequest(BaseModel):
+    """Payload for `POST /api/entities/merge`."""
+
+    source: str
+    target: str
+    kind: str = "technology"
+
+
+def _is_allowed_loopback_origin(header_value: str) -> bool:
+    cleaned = header_value.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in _LOOPBACK_HOSTS
+
+
 def _parse_optional_time(value: str | None, *, end_of_day: bool = False) -> datetime | None:
     try:
         return parse_time_filter(value, end_of_day=end_of_day)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _read_hook_log_tail(log_path: Path, max_lines: int = 30) -> tuple[bool, list[str]]:
+    if not log_path.exists() or not log_path.is_file():
+        return False, []
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return True, lines[-max_lines:]
+
+
+def _latest_backup_info(backup_dir: Path) -> tuple[str | None, str | None, int | None]:
+    if not backup_dir.exists() or not backup_dir.is_dir():
+        return None, None, None
+    snapshots = [p for p in backup_dir.glob("forge-backup-*.db") if p.is_file()]
+    if not snapshots:
+        return None, None, None
+    newest = max(snapshots, key=lambda p: (p.stat().st_mtime, p.name))
+    st = newest.stat()
+    stamp = datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat()
+    return stamp, newest.name, st.st_size
+
+
+def _serialize_eval_report(report: EvalReport) -> dict[str, Any]:
+    misses = [
+        {
+            "query": c.query,
+            "matched_rank": c.matched_rank,
+            "expected_ids": c.expected_ids,
+            "top_hit_id": c.top_hit_id,
+            "top_hit_title": c.top_hit_title,
+        }
+        for c in report.cases
+        if c.matched_rank != 1
+    ]
+    return {
+        "total_cases": report.total_cases,
+        "hit_at_1": report.hit_at_1,
+        "hit_at_5": report.hit_at_5,
+        "hit_at_10": report.hit_at_10,
+        "mrr": report.mrr,
+        "evidence_rate": report.evidence_rate,
+        "p50_latency_ms": report.p50_latency_ms,
+        "p95_latency_ms": report.p95_latency_ms,
+        "misses": misses,
+    }
 
 
 def _serialize_hydrated(
@@ -168,9 +296,17 @@ def create_app(
     app.state.service = svc
 
     @app.middleware("http")
-    async def require_json_on_mutations(request: Request, call_next):
-        """Reject non-JSON mutating requests to guard localhost against browser form/CORS CSRF."""
+    async def require_json_and_loopback_origin(request: Request, call_next):
+        """Restrict mutating routes to same-machine origins and `application/json` payloads."""
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            for hdr_name in ("origin", "referer"):
+                hdr_val = request.headers.get(hdr_name)
+                if hdr_val is not None and not _is_allowed_loopback_origin(hdr_val):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-origin requests are restricted to localhost."},
+                    )
+
             ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return JSONResponse(
@@ -247,6 +383,52 @@ def create_app(
             "memory": _serialize_hydrated(res.hydrated),
         }
 
+    @app.patch("/api/memories/{memory_id}")
+    def patch_memory(memory_id: str, req: MemoryPatchRequest) -> dict[str, Any]:
+        fields = req.model_fields_set
+        existing = svc.get_memory(memory_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found")
+
+        eff_project = (
+            req.project.strip() or None
+            if ("project" in fields and isinstance(req.project, str))
+            else (None if "project" in fields else existing.memory.project)
+        )
+        ev_arg: Any = _UNSET
+        if "evidence" in fields:
+            ev_arg = [
+                parse_evidence_spec(ev, default_project=eff_project)
+                for ev in (req.evidence or [])
+                if ev and ev.strip()
+            ]
+        try:
+            res = svc.patch_memory(
+                memory_id,
+                title=req.title if "title" in fields else _UNSET,
+                raw_content=req.raw_content if "raw_content" in fields else _UNSET,
+                memory_type=req.type if "type" in fields else _UNSET,
+                project=req.project if "project" in fields else _UNSET,
+                summary=req.summary if "summary" in fields else _UNSET,
+                what_happened=req.what_happened if "what_happened" in fields else _UNSET,
+                fix=req.fix if "fix" in fields else _UNSET,
+                lesson=req.lesson if "lesson" in fields else _UNSET,
+                outcome=req.outcome if "outcome" in fields else _UNSET,
+                difficulty=req.difficulty if "difficulty" in fields else _UNSET,
+                visibility=req.visibility if "visibility" in fields else _UNSET,
+                tags=req.tags if "tags" in fields else _UNSET,
+                technologies=req.technologies if "technologies" in fields else _UNSET,
+                evidence=ev_arg,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "redacted_counts": res.redacted_counts,
+            "memory": _serialize_hydrated(res.hydrated),
+        }
+
     @app.delete("/memories/{memory_id}")
     def delete_memory(memory_id: str, hard: bool = Query(default=False)) -> dict[str, str]:
         try:
@@ -266,6 +448,31 @@ def create_app(
         return {
             "source_id": link.source_id,
             "target_id": link.target_id,
+            "link_type": link.link_type,
+            "note": link.note,
+        }
+
+    @app.post("/api/memories/{memory_id}/links")
+    def create_memory_link(memory_id: str, req: MemoryLinkCreateRequest) -> dict[str, Any]:
+        relation = (req.relation or "").strip().lower()
+        if relation not in {"supersedes", "relates_to"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Relation must be either 'supersedes' or 'relates_to'.",
+            )
+        target_id = req.target_id.strip()
+        if not target_id:
+            raise HTTPException(status_code=400, detail="target_id is required.")
+        try:
+            link = svc.link_memories(memory_id, target_id, relation, note=req.note)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "source_id": link.source_id,
+            "target_id": link.target_id,
+            "relation": link.link_type,
             "link_type": link.link_type,
             "note": link.note,
         }
@@ -291,6 +498,7 @@ def create_app(
         memory_type: str | None = Query(default=None, alias="type"),
         tech: str | None = Query(default=None),
         outcome: str | None = Query(default=None),
+        status: str | None = Query(default=None),
         since: str | None = Query(default=None),
         until: str | None = Query(default=None),
         mode: str = Query(default="hybrid"),
@@ -298,6 +506,19 @@ def create_app(
     ) -> dict[str, Any]:
         since_dt = _parse_optional_time(since)
         until_dt = _parse_optional_time(until, end_of_day=True)
+        norm_status = (status or MemoryStatus.APPROVED.value).strip().lower()
+        if norm_status == "approved":
+            statuses: tuple[str, ...] = (MemoryStatus.APPROVED.value,)
+        elif norm_status == "draft":
+            statuses = (MemoryStatus.DRAFT.value,)
+        elif norm_status == "all":
+            statuses = (MemoryStatus.APPROVED.value, MemoryStatus.DRAFT.value)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid status filter. Use 'approved', 'draft', or 'all'.",
+            )
+
         vis = (
             (Visibility.SHAREABLE.value, Visibility.PRIVATE.value)
             if include_private
@@ -310,7 +531,7 @@ def create_app(
             outcome=outcome,
             since=since_dt,
             until=until_dt,
-            statuses=(MemoryStatus.APPROVED.value,),
+            statuses=statuses,
             visibilities=vis,
         )
         hits = svc.search(q, limit=limit, filters=filters, mode=mode, caller="web")
@@ -417,6 +638,214 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"status": "archived", "id": memory_id}
+
+    @app.get("/api/activity")
+    def api_activity(
+        caller: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        norm_caller = caller.strip().lower() if caller and caller.strip() else None
+        items = svc.get_search_activity(caller=norm_caller, limit=limit)
+        return {
+            "count": len(items),
+            "activity": [
+                {
+                    "id": item.id,
+                    "query": item.query,
+                    "mode": item.mode,
+                    "caller": item.caller,
+                    "latency_ms": item.latency_ms,
+                    "result_count": item.result_count,
+                    "top_score": item.top_score,
+                    "top_result_has_evidence": item.top_result_has_evidence,
+                    "created_at": item.created_at.isoformat(),
+                    "returned_memories": item.returned_memories,
+                }
+                for item in items
+            ],
+        }
+
+    @app.get("/api/health/vault")
+    def api_health_vault() -> dict[str, Any]:
+        s = svc.get_stats()
+        db_file = svc.db.db_path
+        wal_file = Path(f"{db_file}-wal")
+        db_size = db_file.stat().st_size if db_file.exists() else 0
+        wal_size = wal_file.stat().st_size if wal_file.exists() else 0
+
+        backup_dir = (Path.home() / "forge-backups").resolve()
+        last_backup_at, last_backup_file, last_backup_bytes = _latest_backup_info(backup_dir)
+
+        hook_log_path = resolve_hook_log_path(svc.config.resolved_home())
+        hook_log_exists, hook_log_tail = _read_hook_log_tail(hook_log_path, max_lines=30)
+
+        return {
+            "version": __version__,
+            "schema_version": svc.db.get_meta("schema_version") or "unknown",
+            "total_memories": s.total_memories,
+            "approved": s.approved_memories,
+            "drafts": s.draft_memories,
+            "indexed_vectors": s.indexed_vectors,
+            "vector_drift": s.approved_memories - s.indexed_vectors,
+            "total_artifacts": s.total_artifacts,
+            "total_entities": s.total_entities,
+            "evidence_coverage_pct": s.evidence_coverage_pct,
+            "projects_count": s.projects_count,
+            "skills_count": s.skills_count,
+            "active_days": s.active_days,
+            "search_count": s.search_count,
+            "p50_latency_ms": s.p50_latency_ms,
+            "p95_latency_ms": s.p95_latency_ms,
+            "active_embedding_model": s.active_embedding_model,
+            "vec_enabled": svc.db.vec_enabled,
+            "db_path": str(db_file),
+            "db_size_bytes": db_size,
+            "wal_size_bytes": wal_size,
+            "backup_dir": str(backup_dir),
+            "last_backup_at": last_backup_at,
+            "last_backup_file": last_backup_file,
+            "last_backup_bytes": last_backup_bytes,
+            "hook_log_path": str(hook_log_path),
+            "hook_log_exists": hook_log_exists,
+            "hook_log_tail": hook_log_tail,
+        }
+
+    @app.post("/api/ops/repair")
+    def api_ops_repair(req: RepairRequest) -> dict[str, Any]:
+        return asdict(svc.repair_index(dry_run=req.dry_run))
+
+    @app.post("/api/ops/backup")
+    def api_ops_backup(req: BackupRequest) -> dict[str, Any]:
+        out_dir = (
+            Path(req.out_dir.strip()).expanduser()
+            if req.out_dir and req.out_dir.strip()
+            else (Path.home() / "forge-backups")
+        )
+        summary = svc.create_backup(out_dir, include_sensitive=req.include_sensitive)
+        return {
+            "sqlite_path": str(summary.sqlite_path),
+            "filename": summary.sqlite_path.name,
+            "markdown_dir": str(summary.markdown_dir),
+            "size_bytes": summary.size_bytes,
+            "memory_count": summary.memory_count,
+            "exported_markdown_count": summary.exported_markdown_count,
+        }
+
+    @app.post("/api/ops/eval")
+    def api_ops_eval(req: EvalRequest) -> dict[str, Any]:
+        target = (
+            Path(req.eval_path.strip()).expanduser()
+            if req.eval_path and req.eval_path.strip()
+            else (svc.config.resolved_home() / "eval_questions.json")
+        )
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"Eval dataset not found: {target}")
+        if not target.is_file():
+            raise HTTPException(status_code=400, detail=f"Eval path is not a file: {target}")
+
+        try:
+            hybrid_report = run_eval_file(svc.retriever, target)
+            fts_payload: dict[str, Any] | None = None
+            if req.compare_fts:
+                fts_retriever = HybridRetriever(
+                    svc.db,
+                    NullEmbeddingProvider(),
+                    svc.config.retrieval,
+                    entity_aliases=svc.config.entities.aliases,
+                )
+                fts_payload = _serialize_eval_report(run_eval_file(fts_retriever, target))
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid eval dataset: {exc}") from exc
+
+        return {
+            "eval_path": str(target.resolve()),
+            "hybrid": _serialize_eval_report(hybrid_report),
+            "fts_only": fts_payload,
+        }
+
+    @app.get("/api/hooks/status")
+    def api_hooks_status(paths: list[str] | None = Query(default=None)) -> dict[str, Any]:
+        raw_paths: list[str] = []
+        for entry in paths or []:
+            for part in entry.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in raw_paths:
+                    raw_paths.append(cleaned)
+
+        repos: list[dict[str, Any]] = []
+        for raw_p in raw_paths:
+            st = inspect_git_hook(raw_p)
+            repos.append(
+                {
+                    "input_path": raw_p,
+                    "repo_path": str(st.repo_path),
+                    "repo_root": str(st.repo_root) if st.repo_root else None,
+                    "hook_path": str(st.hook_path) if st.hook_path else None,
+                    "status": st.status,
+                    "stale_lock": st.stale_lock,
+                    "has_other_hooks": st.has_other_hooks,
+                    "command_preview": st.command_preview,
+                    "error": st.error,
+                }
+            )
+
+        hook_log_path = resolve_hook_log_path(svc.config.resolved_home())
+        hook_log_exists, hook_log_tail = _read_hook_log_tail(hook_log_path, max_lines=30)
+        return {
+            "count": len(repos),
+            "repos": repos,
+            "hook_log_path": str(hook_log_path),
+            "hook_log_exists": hook_log_exists,
+            "hook_log_tail": hook_log_tail,
+        }
+
+    @app.post("/api/hooks/install")
+    def api_hooks_install(req: HookInstallRequest) -> dict[str, Any]:
+        raw_path = (req.repo_path or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="repo_path is required.")
+        resolved = normalize_hook_repo_path(raw_path)
+        if not resolved.exists() or not resolved.is_dir() or not (resolved / ".git").exists():
+            raise HTTPException(
+                status_code=400,
+                detail=f"repo_path must be an existing directory containing .git: {resolved}",
+            )
+        try:
+            res = install_git_hook(
+                resolved,
+                project=req.project.strip() or None if req.project else None,
+                home_dir=svc.config.resolved_home(),
+                db_path=svc.db.db_path,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        inspected = inspect_git_hook(res.repo_root)
+        return {
+            "installed": res.installed,
+            "status": inspected.status,
+            "repo_root": str(res.repo_root),
+            "hook_path": str(res.hook_path),
+            "preserved_existing": res.preserved_existing,
+            "command_preview": res.command_preview,
+        }
+
+    @app.get("/api/entities")
+    def api_entities(kind: str | None = Query(default=None)) -> dict[str, Any]:
+        items = svc.list_entities(kind=kind.strip() or None if kind else None)
+        return {
+            "count": len(items),
+            "entities": [asdict(item) for item in items],
+        }
+
+    @app.post("/api/entities/merge")
+    def api_entities_merge(req: EntityMergeRequest) -> dict[str, Any]:
+        try:
+            res = svc.merge_entities(req.source, req.target, kind=req.kind)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return asdict(res)
 
     @app.get("/export")
     def export(

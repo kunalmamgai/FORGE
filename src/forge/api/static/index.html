@@ -6,18 +6,23 @@
   <title>Forge — Engineering Memory Graph</title>
   <style>
     :root {
-      --bg: #0d1117;
-      --surface: #161b22;
-      --surface-2: #21262d;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #58a6ff;
-      --green: #3fb950;
-      --amber: #d29922;
-      --red: #f85149;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg: #0A0C10;
+      --surface: #12161F;
+      --surface-2: #181E2B;
+      --border: #252E42;
+      --border-soft: #1B2231;
+      --text: #F1F5F9;
+      --muted: #94A3B8;
+      --amber: #F59E0B;
+      --amber-dim: rgba(245, 158, 11, 0.14);
+      --cyan: #38BDF8;
+      --cyan-dim: rgba(56, 189, 248, 0.14);
+      --emerald: #10B981;
+      --emerald-dim: rgba(16, 185, 129, 0.14);
+      --rose: #F43F5E;
+      --rose-dim: rgba(244, 63, 94, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
     }
     * { box-sizing: border-box; }
     body {
@@ -26,6 +31,7 @@
       color: var(--text);
       font-family: var(--sans);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
     header {
       border-bottom: 1px solid var(--border);
@@ -42,70 +48,110 @@
       align-items: center;
       gap: 10px;
       font-weight: 700;
-      font-size: 1.1rem;
+      font-size: 1.05rem;
+      letter-spacing: 0.02em;
     }
-    .brand small { color: var(--muted); font-weight: 400; font-size: 0.85rem; }
-    .stats-bar { display: flex; gap: 14px; font-size: 0.82rem; color: var(--muted); flex-wrap: wrap; }
-    .stats-bar strong { color: var(--text); }
-    nav {
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--amber);
+      box-shadow: 0 0 10px var(--amber);
+    }
+    .brand small {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 0.78rem;
+      font-family: var(--mono);
+    }
+    .stats-bar {
       display: flex;
-      gap: 8px;
-      padding: 12px 24px 0;
+      gap: 14px;
+      font-size: 0.8rem;
+      color: var(--muted);
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .stats-bar strong { color: var(--text); font-family: var(--mono); }
+    nav.tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 24px 0;
       border-bottom: 1px solid var(--border);
       background: var(--surface);
+      overflow-x: auto;
     }
     .tab-btn {
       background: transparent;
       border: 1px solid transparent;
-      border-bottom: none;
+      border-bottom: 2px solid transparent;
       color: var(--muted);
-      padding: 8px 14px;
+      padding: 9px 15px;
       cursor: pointer;
       border-radius: 6px 6px 0 0;
-      font-size: 0.9rem;
+      font-size: 0.88rem;
       font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
     }
+    .tab-btn:hover { color: var(--text); }
     .tab-btn.active {
       color: var(--text);
       background: var(--bg);
       border-color: var(--border);
+      border-bottom-color: var(--amber);
     }
+    main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 60px; }
+    .panel { display: none; }
+    .panel.active { display: block; }
     .badge {
-      display: inline-block;
-      padding: 1px 7px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
       border-radius: 999px;
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       font-family: var(--mono);
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--text);
     }
-    .badge.warn { border-color: var(--amber); color: var(--amber); }
-    .badge.ok { border-color: var(--green); color: var(--green); }
-    .badge.danger { border-color: var(--red); color: var(--red); }
-    main { max-width: 1100px; margin: 0 auto; padding: 20px 24px 48px; }
-    .panel { display: none; }
-    .panel.active { display: block; }
+    .badge.cyan { border-color: rgba(56, 189, 248, 0.45); background: var(--cyan-dim); color: var(--cyan); }
+    .badge.amber { border-color: rgba(245, 158, 11, 0.5); background: var(--amber-dim); color: var(--amber); }
+    .badge.emerald { border-color: rgba(16, 185, 129, 0.5); background: var(--emerald-dim); color: var(--emerald); }
+    .badge.rose { border-color: rgba(244, 63, 94, 0.5); background: var(--rose-dim); color: var(--rose); }
     .controls {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
       gap: 10px;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       padding: 14px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
-    .controls .wide { grid-column: 1 / -1; display: flex; gap: 10px; flex-wrap: wrap; }
+    .controls .wide {
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
     input, select, textarea {
       width: 100%;
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 7px;
       padding: 8px 10px;
-      font-size: 0.9rem;
+      font-size: 0.88rem;
       font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--amber);
     }
     textarea { min-height: 70px; resize: vertical; }
     .wide input[type="text"] { flex: 1 1 280px; }
@@ -113,22 +159,62 @@
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 14px;
+      border-radius: 7px;
+      padding: 8px 13px;
       cursor: pointer;
       font-weight: 600;
-      font-size: 0.88rem;
+      font-size: 0.84rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
-    button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
-    button.success { background: #238636; border-color: #2ea043; color: #fff; }
-    button.danger { background: #da3633; border-color: #f85149; color: #fff; }
-    button:hover { opacity: 0.92; }
+    button:hover { border-color: var(--muted); }
+    button.primary {
+      background: var(--amber);
+      border-color: var(--amber);
+      color: #0A0C10;
+    }
+    button.primary:hover { filter: brightness(1.06); }
+    button.success {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: var(--emerald);
+      color: var(--emerald);
+    }
+    button.danger {
+      background: rgba(244, 63, 94, 0.15);
+      border-color: var(--rose);
+      color: var(--rose);
+    }
+    button.pill-btn {
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 0.8rem;
+    }
+    button.pill-btn.active {
+      background: var(--amber-dim);
+      border-color: var(--amber);
+      color: var(--amber);
+    }
+    button.mem-pill {
+      background: var(--cyan-dim);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--cyan);
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    button.mem-pill:hover { border-color: var(--cyan); }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 14px 16px;
+      border-radius: 10px;
+      padding: 15px 17px;
       margin-bottom: 12px;
+    }
+    .card.highlight {
+      border-color: var(--amber);
+      box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35);
     }
     .card-head {
       display: flex;
@@ -137,68 +223,186 @@
       gap: 12px;
       flex-wrap: wrap;
     }
-    .card-title { font-weight: 700; font-size: 1rem; margin: 0; }
+    .card-title { font-weight: 700; font-size: 0.98rem; margin: 0; }
     .meta-row {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
-      margin-top: 6px;
-      font-size: 0.8rem;
+      gap: 8px;
+      margin-top: 7px;
+      font-size: 0.79rem;
       color: var(--muted);
       align-items: center;
     }
-    .section-text { margin: 8px 0 0; font-size: 0.9rem; white-space: pre-wrap; }
-    .section-label { color: var(--accent); font-weight: 600; font-size: 0.82rem; margin-right: 4px; }
-    .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-    .answer-box {
-      background: #0f1d2e;
-      border: 1px solid #1f6feb;
+    .section-text { margin: 8px 0 0; font-size: 0.88rem; white-space: pre-wrap; color: #DCE3EE; }
+    .section-label { color: var(--amber); font-weight: 600; font-size: 0.8rem; margin-right: 5px; font-family: var(--mono); }
+    .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
+    .inline-drawer {
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
       border-radius: 8px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .inline-drawer input, .inline-drawer select { max-width: 240px; padding: 6px 8px; font-size: 0.82rem; }
+    .breakdown-box {
+      margin-top: 10px;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--cyan);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .answer-box {
+      background: var(--surface-2);
+      border: 1px solid var(--cyan);
+      border-radius: 10px;
       padding: 14px 16px;
       margin-bottom: 16px;
       white-space: pre-wrap;
-      font-size: 0.92rem;
+      font-size: 0.9rem;
     }
-    .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
-    @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
-    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 18px 0 10px;
+      flex-wrap: wrap;
+    }
+    .section-header h3 {
+      margin: 0;
+      font-size: 0.95rem;
+      letter-spacing: 0.02em;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .metric-label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .metric-val { font-size: 1.35rem; font-weight: 700; font-family: var(--mono); margin-top: 4px; color: var(--text); }
+    .metric-sub { font-size: 0.78rem; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    td.mono { font-family: var(--mono); font-size: 0.8rem; }
+    pre.log-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: #CBD5E1;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      margin: 10px 0 0;
+    }
+    details summary {
+      cursor: pointer;
+      color: var(--cyan);
+      font-weight: 600;
+      font-size: 0.84rem;
+      margin-top: 8px;
+    }
     dialog {
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 10px;
-      max-width: 640px;
+      max-width: 650px;
       width: 92vw;
       padding: 18px;
     }
-    dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.72); }
     .form-grid { display: grid; gap: 10px; margin-top: 10px; }
-    .form-grid label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 3px; }
-    .empty { color: var(--muted); padding: 20px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; }
+    .form-grid label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 3px; }
+    .empty {
+      color: var(--muted);
+      padding: 18px;
+      text-align: center;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      font-size: 0.86rem;
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 999;
+      background: var(--surface-2);
+      border: 1px solid var(--amber);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.84rem;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      display: none;
+      max-width: 420px;
+    }
+    .toast.error { border-color: var(--rose); color: #FECDD3; }
+    .toast.show { display: block; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
-      <span>Forge</span>
-      <small>Local-First Engineering Memory Graph</small>
+      <span class="brand-dot"></span>
+      <span>FORGE</span>
+      <small id="hdr-version">local-first memory graph</small>
     </div>
-    <div class="stats-bar" id="stats-bar">Loading stats...</div>
+    <div class="stats-bar" id="stats-bar">Loading vault stats...</div>
   </header>
 
-  <nav>
-    <button class="tab-btn active" data-tab="search">Search &amp; Ask</button>
-    <button class="tab-btn" data-tab="drafts">Drafts Queue <span class="badge" id="draft-count">0</span></button>
-    <button class="tab-btn" data-tab="timeline">Timeline &amp; Weak Skills</button>
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="memories">Drafts &amp; Memories <span class="badge amber" id="draft-count">0</span></button>
+    <button class="tab-btn" data-tab="activity">AI Activity Feed</button>
+    <button class="tab-btn" data-tab="health">Vault Health &amp; Eval</button>
+    <button class="tab-btn" data-tab="ops">Repos, Hooks &amp; Entities</button>
   </nav>
 
   <main>
-    <section id="tab-search" class="panel active">
+    <!-- TAB 1: DRAFTS & MEMORIES -->
+    <section id="tab-memories" class="panel active">
+      <div class="section-header" style="margin-top:0;">
+        <h3>Pending Drafts Queue <span class="badge amber" id="draft-queue-badge">0</span></h3>
+        <button id="btn-refresh-drafts">Refresh Queue</button>
+      </div>
+      <div id="drafts-list"></div>
+
+      <div id="spotlight-box"></div>
+
+      <div class="section-header">
+        <h3>Memory Explorer &amp; Hybrid Search</h3>
+        <label style="font-size:0.82rem; color:var(--muted); display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="toggle-breakdown" style="width:auto;" /> Show Score Breakdown
+        </label>
+      </div>
       <div class="controls">
         <div class="wide">
-          <input id="q-input" type="text" placeholder="Search commits, bugs, decisions, or ask a question..." />
+          <input id="q-input" type="text" placeholder="Search commits, bugs, decisions, SHAs, filenames, or ask a question..." />
           <button class="primary" id="btn-search">Search</button>
           <button id="btn-ask">Ask</button>
         </div>
@@ -215,56 +419,129 @@
         <div>
           <select id="f-type">
             <option value="">All types</option>
-            <option value="bug">bug</option>
             <option value="decision">decision</option>
+            <option value="bug">bug</option>
+            <option value="learning">learning</option>
             <option value="commit">commit</option>
             <option value="pr">pr</option>
-            <option value="learning">learning</option>
             <option value="dsa_attempt">dsa_attempt</option>
             <option value="interview_note">interview_note</option>
             <option value="project_update">project_update</option>
           </select>
         </div>
         <div>
-          <select id="f-visibility">
-            <option value="true">Visibility: Shareable + Private</option>
-            <option value="false">Visibility: Shareable only</option>
+          <select id="f-status">
+            <option value="approved">Status: Approved</option>
+            <option value="draft">Status: Drafts</option>
+            <option value="all">Status: All</option>
           </select>
         </div>
-        <div><input id="f-since" type="text" placeholder="Since (e.g. 30d or 2026-01-01)" /></div>
-        <div><input id="f-until" type="text" placeholder="Until (e.g. 2026-12-31)" /></div>
+        <div>
+          <select id="f-visibility">
+            <option value="true">Shareable + Private</option>
+            <option value="false">Shareable only</option>
+          </select>
+        </div>
+        <div><input id="f-since" type="text" placeholder="Since (e.g. 14d or 2026-12-01)" /></div>
       </div>
       <div id="ask-output"></div>
       <div id="search-results"></div>
     </section>
 
-    <section id="tab-drafts" class="panel">
-      <div id="drafts-list"></div>
-    </section>
-
-    <section id="tab-timeline" class="panel">
-      <div class="controls">
-        <div class="wide">
-          <select id="tl-project"></select>
-          <input id="tl-since" type="text" placeholder="Since (e.g. 6m)" style="max-width: 180px;" />
-          <input id="tl-until" type="text" placeholder="Until" style="max-width: 180px;" />
-          <button class="primary" id="btn-load-tl">Load Timeline</button>
+    <!-- TAB 2: AI ACTIVITY FEED -->
+    <section id="tab-activity" class="panel">
+      <div class="section-header" style="margin-top:0;">
+        <h3>Proof of Recall — AI &amp; Search Activity Feed</h3>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <button class="pill-btn active" data-caller="">All</button>
+          <button class="pill-btn" data-caller="mcp">MCP (AI)</button>
+          <button class="pill-btn" data-caller="web">Web</button>
+          <button class="pill-btn" data-caller="cli">CLI</button>
+          <select id="activity-limit" style="width:auto; padding:6px 10px;">
+            <option value="25">25 entries</option>
+            <option value="50" selected>50 entries</option>
+            <option value="100">100 entries</option>
+          </select>
+          <button id="btn-refresh-activity">Refresh</button>
         </div>
       </div>
-      <div class="grid-2">
-        <div>
-          <h3>Project Timeline</h3>
-          <div id="timeline-list"></div>
+      <div id="activity-feed"></div>
+    </section>
+
+    <!-- TAB 3: VAULT HEALTH & EVAL -->
+    <section id="tab-health" class="panel">
+      <div class="section-header" style="margin-top:0;">
+        <h3>Vault Integrity, Vectors &amp; Backups</h3>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="btn-refresh-health">Refresh</button>
+          <button id="btn-repair-dry">Dry-Run Repair</button>
+          <button class="primary" id="btn-repair">Repair Vector Index</button>
+          <button class="success" id="btn-backup">Backup Now</button>
         </div>
-        <div>
-          <h3>Weak &amp; Active Skills</h3>
-          <div style="margin-bottom:10px;">
-            <label style="font-size:0.85rem; color:var(--muted);">
-              <input type="checkbox" id="skills-weak-only" checked style="width:auto;" /> Weak areas only
+      </div>
+      <div class="metrics-grid" id="health-cards"></div>
+      <div id="ops-result-box"></div>
+
+      <div class="card">
+        <div class="section-header" style="margin-top:0;">
+          <h3>Retrieval Eval Benchmark (Hybrid vs. FTS5-Only)</h3>
+        </div>
+        <div class="controls" style="margin-bottom:12px;">
+          <div class="wide">
+            <input id="eval-path-input" type="text" placeholder="Optional dataset path (defaults to ~/.forge/eval_questions.json)" />
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.84rem; color:var(--muted); white-space:nowrap;">
+              <input type="checkbox" id="eval-compare-fts" checked style="width:auto;" /> Compare FTS5-Only
             </label>
+            <button class="primary" id="btn-run-eval">Run Retrieval Eval</button>
           </div>
-          <div id="skills-list"></div>
         </div>
+        <div id="eval-output">
+          <div class="empty">Click "Run Retrieval Eval" to benchmark Hybrid vs. FTS5-Only on your local eval dataset.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: REPOS, HOOKS & ENTITIES -->
+    <section id="tab-ops" class="panel">
+      <div class="card">
+        <div class="section-header" style="margin-top:0;">
+          <h3>Git Post-Commit Hook Manager</h3>
+          <button id="btn-refresh-hooks">Re-Inspect Saved Repos</button>
+        </div>
+        <div class="controls" style="margin-bottom:12px;">
+          <div class="wide">
+            <input id="hook-repo-input" type="text" placeholder="Local git repo path (e.g. C:\Users\Kunal\OneDrive\Desktop\Long Project)" />
+            <input id="hook-project-input" type="text" placeholder="Optional project name override" style="max-width:220px;" />
+            <button id="btn-hook-inspect">Add &amp; Inspect</button>
+            <button class="primary" id="btn-hook-install">Install / Upgrade Hook</button>
+          </div>
+        </div>
+        <div id="hooks-table"></div>
+        <details>
+          <summary>View ~/.forge/hook.log (last 30 lines)</summary>
+          <pre class="log-box" id="hook-log-viewer">Loading hook.log...</pre>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="section-header" style="margin-top:0;">
+          <h3>Graph Entity Hygiene &amp; Deduplication</h3>
+          <button id="btn-refresh-entities">Refresh Entities</button>
+        </div>
+        <div class="controls" style="margin-bottom:12px;">
+          <div class="wide">
+            <select id="merge-kind" style="max-width:160px;">
+              <option value="technology">technology</option>
+              <option value="skill">skill</option>
+              <option value="concept">concept</option>
+              <option value="project">project</option>
+            </select>
+            <input id="merge-source" type="text" placeholder="Duplicate entity name (e.g. gemini-api)" />
+            <input id="merge-target" type="text" placeholder="Canonical target name (e.g. Gemini)" />
+            <button class="primary" id="btn-entity-merge">Merge Duplicate Entity</button>
+          </div>
+        </div>
+        <div id="entities-table"></div>
       </div>
     </section>
   </main>
@@ -301,8 +578,15 @@
     </div>
   </dialog>
 
+  <div class="toast" id="toast"></div>
+
   <script>
     const JSON_HEADERS = { "Content-Type": "application/json" };
+    const HOOK_REPOS_STORAGE_KEY = "forge.hookRepos.v1";
+    let activeCallerFilter = "";
+    let knownProjects = [];
+    let recentMemoryOptions = [];
+    let toastTimer = null;
 
     function el(tag, attrs = {}, text = null) {
       const node = document.createElement(tag);
@@ -312,6 +596,14 @@
       }
       if (text !== null && text !== undefined) node.textContent = String(text);
       return node;
+    }
+
+    function showToast(msg, isError = false) {
+      const box = document.getElementById("toast");
+      box.textContent = msg;
+      box.className = "toast show" + (isError ? " error" : "");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { box.className = "toast"; }, 4200);
     }
 
     async function apiJson(url, method = "GET", payload = null) {
@@ -326,27 +618,93 @@
       return data;
     }
 
+    function fmtBytes(bytes) {
+      if (bytes === null || bytes === undefined) return "-";
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return "-";
+      return String(iso).replace("T", " ").slice(0, 19);
+    }
+
+    function loadSavedRepoPaths() {
+      try {
+        const raw = localStorage.getItem(HOOK_REPOS_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x.trim()) : [];
+      } catch (_err) {
+        return [];
+      }
+    }
+
+    function saveRepoPaths(paths) {
+      const unique = [];
+      for (const p of paths) {
+        const cleaned = String(p || "").trim();
+        if (cleaned && !unique.includes(cleaned)) unique.push(cleaned);
+      }
+      localStorage.setItem(HOOK_REPOS_STORAGE_KEY, JSON.stringify(unique));
+      return unique;
+    }
+
+    function addSavedRepoPath(repoPath) {
+      const existing = loadSavedRepoPaths();
+      existing.push(repoPath);
+      return saveRepoPaths(existing);
+    }
+
+    function removeSavedRepoPath(repoPath) {
+      const remaining = loadSavedRepoPaths().filter((p) => p !== repoPath);
+      return saveRepoPaths(remaining);
+    }
+
+    function switchTab(tabName) {
+      for (const b of document.querySelectorAll(".tab-btn")) {
+        b.classList.toggle("active", b.dataset.tab === tabName);
+      }
+      for (const p of document.querySelectorAll(".panel")) {
+        p.classList.toggle("active", p.id === `tab-${tabName}`);
+      }
+      if (tabName === "activity") loadActivity().catch((e) => showToast(e.message, true));
+      if (tabName === "health") loadHealth().catch((e) => showToast(e.message, true));
+      if (tabName === "ops") {
+        loadHooks().catch((e) => showToast(e.message, true));
+        loadEntities().catch((e) => showToast(e.message, true));
+      }
+    }
+
     function renderMemoryCard(mem, opts = {}) {
-      const card = el("div", { class: "card" });
+      const card = el("div", { class: "card" + (opts.highlight ? " highlight" : "") });
       const head = el("div", { class: "card-head" });
       head.appendChild(el("h4", { class: "card-title" }, mem.title));
+
       const badges = el("div", { style: "display:flex; gap:6px; flex-wrap:wrap;" });
-      badges.appendChild(el("span", { class: "badge" }, mem.id));
+      badges.appendChild(el("span", { class: "badge cyan" }, mem.id));
       badges.appendChild(el("span", { class: "badge" }, mem.type));
-      if (mem.visibility !== "shareable") badges.appendChild(el("span", { class: "badge warn" }, mem.visibility));
-      if (mem.superseded_by && mem.superseded_by.length) {
-        badges.appendChild(el("span", { class: "badge danger" }, "superseded by " + mem.superseded_by.join(", ")));
+      if (!mem.project) {
+        badges.appendChild(el("span", { class: "badge amber" }, "project missing"));
       }
-      if (opts.score !== undefined) badges.appendChild(el("span", { class: "badge ok" }, "score " + Number(opts.score).toFixed(3)));
+      if (mem.visibility !== "shareable") {
+        badges.appendChild(el("span", { class: "badge amber" }, mem.visibility));
+      }
+      if (mem.superseded_by && mem.superseded_by.length) {
+        badges.appendChild(el("span", { class: "badge rose" }, "superseded by " + mem.superseded_by.join(", ")));
+      }
+      if (opts.score !== undefined) {
+        badges.appendChild(el("span", { class: "badge emerald" }, "score " + Number(opts.score).toFixed(3)));
+      }
       head.appendChild(badges);
       card.appendChild(head);
 
       const meta = el("div", { class: "meta-row" });
-      meta.appendChild(el("span", {}, `Project: ${mem.project || "-"}`));
-      meta.appendChild(el("span", {}, `• Date: ${(mem.occurred_at || "").slice(0, 10)}`));
-      meta.appendChild(el("span", {}, `• Outcome: ${mem.outcome || "-"}`));
+      meta.appendChild(el("span", {}, `Project: ${mem.project || "(unassigned)"}`));
+      meta.appendChild(el("span", {}, `Date: ${(mem.occurred_at || "").slice(0, 10)}`));
+      meta.appendChild(el("span", {}, `Outcome: ${mem.outcome || "-"}`));
       if (mem.citations && mem.citations.length) {
-        meta.appendChild(el("span", {}, `• Evidence: ${mem.citations.join(", ")}`));
+        meta.appendChild(el("span", {}, `Evidence: ${mem.citations.join(", ")}`));
       }
       card.appendChild(meta);
 
@@ -364,34 +722,115 @@
         }
       }
 
+      if (opts.showBreakdown && opts.breakdown) {
+        const bd = opts.breakdown;
+        const row = el("div", { class: "breakdown-box" });
+        const parts = [
+          `fts=${bd.fts_score} (#${bd.fts_rank ?? "-"})`,
+          `vec=${bd.vec_score} (#${bd.vec_rank ?? "-"}, sim=${bd.vec_similarity ?? "-"})`,
+          `rec=${bd.recency_score}`,
+          `imp=${bd.importance_score}`,
+          `exact=${bd.exact_match_boost}`,
+          `mult=${bd.type_multiplier}`,
+          `sup=${bd.superseded_penalty}`,
+        ];
+        row.textContent = parts.join(" | ");
+        card.appendChild(row);
+      }
+
       const actions = el("div", { class: "actions" });
       if (opts.isDraft) {
-        const btnConfirm = el("button", { class: "success" }, "Confirm");
+        const btnConfirm = el("button", { class: "success" }, "Approve");
         btnConfirm.onclick = async () => {
           await apiJson(`/drafts/${mem.id}/confirm`, "POST", {});
-          await refreshAll();
+          showToast(`Approved draft ${mem.id}`);
+          await refreshCore();
         };
         const btnReject = el("button", { class: "danger" }, "Reject");
         btnReject.onclick = async () => {
           await apiJson(`/drafts/${mem.id}/reject`, "POST", {});
-          await refreshAll();
+          showToast(`Rejected draft ${mem.id}`);
+          await refreshCore();
         };
         actions.appendChild(btnConfirm);
         actions.appendChild(btnReject);
       }
+
       const btnEdit = el("button", {}, "Edit");
       btnEdit.onclick = () => openEditModal(mem);
       actions.appendChild(btnEdit);
+
+      const linkDrawer = el("div", { class: "inline-drawer", style: "display:none;" });
+      const targetInput = el("input", { type: "text", placeholder: "Target memory ID..." });
+      const targetPicker = el("select");
+      targetPicker.appendChild(el("option", { value: "" }, "Pick recent memory..."));
+      for (const optMem of recentMemoryOptions) {
+        if (optMem.id !== mem.id) {
+          targetPicker.appendChild(
+            el("option", { value: optMem.id }, `${optMem.id} — ${optMem.title.slice(0, 48)}`)
+          );
+        }
+      }
+      targetPicker.onchange = () => { if (targetPicker.value) targetInput.value = targetPicker.value; };
+      const relSelect = el("select", { style: "max-width:140px;" });
+      relSelect.appendChild(el("option", { value: "supersedes" }, "supersedes"));
+      relSelect.appendChild(el("option", { value: "relates_to" }, "relates_to"));
+      const btnSaveLink = el("button", { class: "primary" }, "Link");
+      btnSaveLink.onclick = async () => {
+        const tid = targetInput.value.trim();
+        if (!tid) return showToast("Choose or enter a target memory ID.", true);
+        await apiJson(`/api/memories/${mem.id}/links`, "POST", {
+          target_id: tid,
+          relation: relSelect.value,
+        });
+        showToast(`Linked ${mem.id} ${relSelect.value} ${tid}`);
+        linkDrawer.style.display = "none";
+        await refreshCore();
+      };
+      linkDrawer.appendChild(targetPicker);
+      linkDrawer.appendChild(targetInput);
+      linkDrawer.appendChild(relSelect);
+      linkDrawer.appendChild(btnSaveLink);
+
+      const btnSupersede = el("button", {}, "Mark as Supersedes...");
+      btnSupersede.onclick = () => {
+        linkDrawer.style.display = linkDrawer.style.display === "none" ? "flex" : "none";
+      };
+      actions.appendChild(btnSupersede);
+
+      if (!mem.project) {
+        const projInput = el("input", {
+          type: "text",
+          placeholder: "Assign project...",
+          style: "max-width:180px; padding:6px 9px;",
+        });
+        if (knownProjects.length) {
+          projInput.setAttribute("list", "project-suggestions");
+        }
+        const btnAssign = el("button", { class: "primary" }, "Save Project");
+        btnAssign.onclick = async () => {
+          const val = projInput.value.trim();
+          if (!val) return showToast("Enter a project name first.", true);
+          await apiJson(`/api/memories/${mem.id}`, "PATCH", { project: val });
+          showToast(`Assigned ${mem.id} -> ${val}`);
+          await refreshCore();
+        };
+        actions.appendChild(projInput);
+        actions.appendChild(btnAssign);
+      }
+
       if (!opts.isDraft) {
         const btnDel = el("button", { class: "danger" }, "Archive");
         btnDel.onclick = async () => {
           await apiJson(`/memories/${mem.id}`, "DELETE", {});
-          await runSearch();
-          await refreshStats();
+          showToast(`Archived ${mem.id}`);
+          await refreshCore();
         };
         actions.appendChild(btnDel);
       }
+
       card.appendChild(actions);
+      card.appendChild(linkDrawer);
       return card;
     }
 
@@ -419,7 +858,7 @@
       const payload = {
         title: document.getElementById("edit-title").value,
         type: document.getElementById("edit-type").value,
-        project: document.getElementById("edit-project").value || null,
+        project: document.getElementById("edit-project").value.trim() || null,
         outcome: document.getElementById("edit-outcome").value,
         visibility: document.getElementById("edit-visibility").value,
         technologies: splitList(document.getElementById("edit-tech").value),
@@ -431,17 +870,20 @@
       };
       await apiJson(`/memories/${id}`, "PUT", payload);
       document.getElementById("edit-dialog").close();
-      await refreshAll();
+      showToast(`Updated memory ${id}`);
+      await refreshCore();
     };
 
-    async function refreshStats() {
-      const s = await apiJson("/stats");
+    async function refreshHeader() {
+      const [h, s] = await Promise.all([apiJson("/health"), apiJson("/stats")]);
+      document.getElementById("hdr-version").textContent = `v${h.version} · ${h.embedding_model}`;
       const bar = document.getElementById("stats-bar");
       bar.replaceChildren();
+      const drift = s.approved_memories - s.indexed_vectors;
       for (const [label, val] of [
         ["Approved:", s.approved_memories],
+        ["Vectors:", `${s.indexed_vectors}${drift === 0 ? "" : " (drift " + drift + ")"}`],
         ["Drafts:", s.draft_memories],
-        ["Artifacts:", s.total_artifacts],
         ["Evidence:", `${s.evidence_coverage_pct}%`],
         ["p50:", `${s.p50_latency_ms}ms`],
       ]) {
@@ -456,40 +898,56 @@
     async function loadProjects() {
       const data = await apiJson("/projects");
       const fProj = document.getElementById("f-project");
-      const tlProj = document.getElementById("tl-project");
       const prevF = fProj.value;
-      const prevTl = tlProj.value;
       fProj.replaceChildren(el("option", { value: "" }, "All projects"));
-      tlProj.replaceChildren();
-      if (!data.projects.length) {
-        tlProj.appendChild(el("option", { value: "" }, "(no projects yet)"));
+      knownProjects = data.projects.map((p) => p.project);
+      let dl = document.getElementById("project-suggestions");
+      if (!dl) {
+        dl = el("datalist", { id: "project-suggestions" });
+        document.body.appendChild(dl);
       }
+      dl.replaceChildren();
       for (const item of data.projects) {
         fProj.appendChild(el("option", { value: item.project }, `${item.project} (${item.count})`));
-        tlProj.appendChild(el("option", { value: item.project }, `${item.project} (${item.count})`));
+        dl.appendChild(el("option", { value: item.project }));
       }
       if (prevF) fProj.value = prevF;
-      if (prevTl) tlProj.value = prevTl;
+    }
+
+    async function loadDrafts() {
+      const data = await apiJson("/drafts");
+      document.getElementById("draft-queue-badge").textContent = String(data.count);
+      const box = document.getElementById("drafts-list");
+      box.replaceChildren();
+      if (!data.drafts.length) {
+        box.appendChild(el("div", { class: "empty" }, "Drafts queue is empty — zero unreviewed items."));
+        return;
+      }
+      for (const d of data.drafts) {
+        box.appendChild(renderMemoryCard(d, { isDraft: true }));
+      }
     }
 
     async function runSearch() {
       const params = new URLSearchParams({
         q: document.getElementById("q-input").value,
         mode: document.getElementById("f-mode").value,
+        status: document.getElementById("f-status").value,
         include_private: document.getElementById("f-visibility").value,
-        limit: "20",
+        limit: "25",
       });
       for (const [param, id] of [
         ["project", "f-project"],
         ["type", "f-type"],
         ["since", "f-since"],
-        ["until", "f-until"],
       ]) {
         const val = document.getElementById(id).value.trim();
         if (val) params.set(param, val);
       }
       document.getElementById("ask-output").replaceChildren();
       const res = await apiJson(`/search?${params.toString()}`);
+      recentMemoryOptions = res.results.map((r) => r.memory);
+      const showBd = document.getElementById("toggle-breakdown").checked;
       const box = document.getElementById("search-results");
       box.replaceChildren();
       if (!res.results.length) {
@@ -497,7 +955,13 @@
         return;
       }
       for (const hit of res.results) {
-        box.appendChild(renderMemoryCard(hit.memory, { score: hit.score }));
+        box.appendChild(
+          renderMemoryCard(hit.memory, {
+            score: hit.score,
+            breakdown: hit.breakdown,
+            showBreakdown: showBd,
+          })
+        );
       }
     }
 
@@ -508,7 +972,6 @@
         question: q,
         project: document.getElementById("f-project").value || null,
         since: document.getElementById("f-since").value.trim() || null,
-        until: document.getElementById("f-until").value.trim() || null,
       };
       const resp = await apiJson("/ask", "POST", payload);
       const askBox = document.getElementById("ask-output");
@@ -518,91 +981,398 @@
       await runSearch();
     }
 
-    async function loadDrafts() {
-      const data = await apiJson("/drafts");
-      const box = document.getElementById("drafts-list");
-      box.replaceChildren();
-      if (!data.drafts.length) {
-        box.appendChild(el("div", { class: "empty" }, "Drafts queue is empty."));
-        return;
-      }
-      for (const d of data.drafts) {
-        box.appendChild(renderMemoryCard(d, { isDraft: true }));
+    async function jumpToMemory(memoryId) {
+      try {
+        const mem = await apiJson(`/memories/${encodeURIComponent(memoryId)}`);
+        switchTab("memories");
+        const spot = document.getElementById("spotlight-box");
+        spot.replaceChildren();
+        const hdr = el("div", { class: "section-header" });
+        hdr.appendChild(el("h3", {}, `Focused Memory: ${mem.id}`));
+        const closeBtn = el("button", {}, "Clear Focus");
+        closeBtn.onclick = () => spot.replaceChildren();
+        hdr.appendChild(closeBtn);
+        spot.appendChild(hdr);
+        spot.appendChild(renderMemoryCard(mem, { highlight: true, isDraft: mem.status === "draft" }));
+        spot.scrollIntoView({ behavior: "smooth", block: "start" });
+      } catch (err) {
+        showToast(err.message, true);
       }
     }
 
-    async function loadTimelineAndSkills() {
-      const proj = document.getElementById("tl-project").value;
-      const tlBox = document.getElementById("timeline-list");
-      tlBox.replaceChildren();
-      if (!proj) {
-        tlBox.appendChild(el("div", { class: "empty" }, "Select a project to view its timeline."));
-      } else {
-        const params = new URLSearchParams();
-        const s = document.getElementById("tl-since").value.trim();
-        const u = document.getElementById("tl-until").value.trim();
-        if (s) params.set("since", s);
-        if (u) params.set("until", u);
-        const data = await apiJson(`/timeline/${encodeURIComponent(proj)}?${params.toString()}`);
-        if (!data.events.length) {
-          tlBox.appendChild(el("div", { class: "empty" }, "No events in this time window."));
-        } else {
-          for (const ev of data.events) tlBox.appendChild(renderMemoryCard(ev));
+    async function loadActivity() {
+      const limit = document.getElementById("activity-limit").value || "50";
+      const params = new URLSearchParams({ limit });
+      if (activeCallerFilter) params.set("caller", activeCallerFilter);
+      const data = await apiJson(`/api/activity?${params.toString()}`);
+      const box = document.getElementById("activity-feed");
+      box.replaceChildren();
+      if (!data.activity.length) {
+        box.appendChild(el("div", { class: "empty" }, "No logged search activity for this caller filter yet."));
+        return;
+      }
+      for (const item of data.activity) {
+        const card = el("div", { class: "card" });
+        const head = el("div", { class: "card-head" });
+        const left = el("div", { style: "display:flex; gap:8px; flex-wrap:wrap; align-items:center;" });
+        const callerClass =
+          item.caller === "mcp" ? "cyan" : item.caller === "web" ? "amber" : item.caller === "cli" ? "emerald" : "";
+        left.appendChild(el("span", { class: `badge ${callerClass}` }, item.caller.toUpperCase()));
+        left.appendChild(el("strong", {}, item.query || "(empty query)"));
+        head.appendChild(left);
+
+        const right = el("div", { style: "display:flex; gap:6px; flex-wrap:wrap; align-items:center;" });
+        right.appendChild(el("span", { class: "badge" }, item.mode));
+        right.appendChild(el("span", { class: "badge" }, `${Number(item.latency_ms).toFixed(1)} ms`));
+        right.appendChild(
+          el("span", { class: "badge emerald" }, item.top_score !== null ? `top ${Number(item.top_score).toFixed(3)}` : "top -")
+        );
+        right.appendChild(el("span", { class: "badge" }, `${item.result_count} hits`));
+        head.appendChild(right);
+        card.appendChild(head);
+
+        const meta = el("div", { class: "meta-row" });
+        meta.appendChild(el("span", {}, `Time (UTC): ${fmtTime(item.created_at)}`));
+        card.appendChild(meta);
+
+        if (item.returned_memories && item.returned_memories.length) {
+          const pills = el("div", { class: "actions" });
+          for (const rm of item.returned_memories) {
+            const label = rm.title ? `${rm.id} · ${rm.title}` : rm.id;
+            if (rm.title === "[deleted]") {
+              pills.appendChild(el("span", { class: "badge rose" }, label));
+            } else {
+              const btn = el("button", { class: "mem-pill" }, label);
+              btn.onclick = () => jumpToMemory(rm.id);
+              pills.appendChild(btn);
+            }
+          }
+          card.appendChild(pills);
         }
+        box.appendChild(card);
+      }
+    }
+
+    async function loadHealth() {
+      const h = await apiJson("/api/health/vault");
+      const grid = document.getElementById("health-cards");
+      grid.replaceChildren();
+      const driftOk = h.vector_drift === 0;
+      const cards = [
+        [
+          "Approved / Indexed",
+          `${h.approved} / ${h.indexed_vectors}`,
+          driftOk ? "Synced (0 drift)" : `Drift: ${h.vector_drift}`,
+          driftOk ? "emerald" : "amber",
+        ],
+        [
+          "Drafts / Artifacts",
+          `${h.drafts} / ${h.total_artifacts}`,
+          `${h.total_entities} entities · ${h.evidence_coverage_pct}% evidence`,
+          "cyan",
+        ],
+        [
+          "DB + WAL Size",
+          `${fmtBytes(h.db_size_bytes)} + ${fmtBytes(h.wal_size_bytes)}`,
+          `Schema v${h.schema_version} · ${h.active_days} active days`,
+          "",
+        ],
+        [
+          "Last Backup",
+          h.last_backup_at ? fmtTime(h.last_backup_at) : "None yet",
+          h.last_backup_file ? `${h.last_backup_file} (${fmtBytes(h.last_backup_bytes)})` : h.backup_dir,
+          h.last_backup_at ? "emerald" : "amber",
+        ],
+      ];
+      for (const [label, val, sub, pillTone] of cards) {
+        const mc = el("div", { class: "metric-card" });
+        mc.appendChild(el("div", { class: "metric-label" }, label));
+        mc.appendChild(el("div", { class: "metric-val" }, val));
+        const subEl = el("div", { class: "metric-sub" });
+        if (pillTone) subEl.appendChild(el("span", { class: `badge ${pillTone}` }, sub));
+        else subEl.textContent = sub;
+        mc.appendChild(subEl);
+        grid.appendChild(mc);
+      }
+    }
+
+    function renderOpsSummary(title, lines, tone = "emerald") {
+      const box = document.getElementById("ops-result-box");
+      box.replaceChildren();
+      const card = el("div", { class: "card" });
+      const head = el("div", { class: "card-head" });
+      head.appendChild(el("h4", { class: "card-title" }, title));
+      head.appendChild(el("span", { class: `badge ${tone}` }, "complete"));
+      card.appendChild(head);
+      const pre = el("pre", { class: "log-box" }, lines.join("\n"));
+      card.appendChild(pre);
+      box.appendChild(card);
+    }
+
+    function renderEvalTable(data) {
+      const box = document.getElementById("eval-output");
+      box.replaceChildren();
+      const tbl = el("table");
+      const thead = el("thead");
+      const hrow = el("tr");
+      for (const col of ["Mode", "Cases", "Hit@1", "Hit@5", "Hit@10", "MRR", "Evidence", "p50 / p95 (ms)"]) {
+        hrow.appendChild(el("th", {}, col));
+      }
+      thead.appendChild(hrow);
+      tbl.appendChild(thead);
+
+      const tbody = el("tbody");
+      for (const [label, rep] of [
+        ["Hybrid (Default)", data.hybrid],
+        ...(data.fts_only ? [["FTS5-Only Baseline", data.fts_only]] : []),
+      ]) {
+        const tr = el("tr");
+        tr.appendChild(el("td", {}, label));
+        tr.appendChild(el("td", { class: "mono" }, rep.total_cases));
+        tr.appendChild(el("td", { class: "mono" }, `${(rep.hit_at_1 * 100).toFixed(1)}%`));
+        tr.appendChild(el("td", { class: "mono" }, `${(rep.hit_at_5 * 100).toFixed(1)}%`));
+        tr.appendChild(el("td", { class: "mono" }, `${(rep.hit_at_10 * 100).toFixed(1)}%`));
+        tr.appendChild(el("td", { class: "mono" }, Number(rep.mrr).toFixed(3)));
+        tr.appendChild(el("td", { class: "mono" }, `${(rep.evidence_rate * 100).toFixed(1)}%`));
+        tr.appendChild(el("td", { class: "mono" }, `${rep.p50_latency_ms} / ${rep.p95_latency_ms}`));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      box.appendChild(tbl);
+
+      if (data.hybrid.misses && data.hybrid.misses.length) {
+        const det = el("details");
+        det.appendChild(el("summary", {}, `Hybrid Rank-#1 misses (${data.hybrid.misses.length})`));
+        const list = el("ul", { style: "margin:8px 0 0; padding-left:20px; font-size:0.82rem; color:var(--muted);" });
+        for (const m of data.hybrid.misses) {
+          list.appendChild(
+            el(
+              "li",
+              {},
+              `[rank ${m.matched_rank ?? "miss"}] "${m.query}" -> #1 was ${m.top_hit_id || "-"} (${m.top_hit_title || "-"})`
+            )
+          );
+        }
+        det.appendChild(list);
+        box.appendChild(det);
+      }
+    }
+
+    async function loadHooks() {
+      const saved = loadSavedRepoPaths();
+      const params = new URLSearchParams();
+      for (const p of saved) params.append("paths", p);
+      const data = await apiJson(`/api/hooks/status?${params.toString()}`);
+
+      const logBox = document.getElementById("hook-log-viewer");
+      if (!data.hook_log_exists) {
+        logBox.textContent = `No hook.log found at ${data.hook_log_path}`;
+      } else if (!data.hook_log_tail.length) {
+        logBox.textContent = `${data.hook_log_path} is empty (0 errors logged).`;
+      } else {
+        logBox.textContent = data.hook_log_tail.join("\n");
       }
 
-      const weakOnly = document.getElementById("skills-weak-only").checked;
-      const skData = await apiJson(`/skills?weak_only=${weakOnly}`);
-      const skBox = document.getElementById("skills-list");
-      skBox.replaceChildren();
-      if (!skData.skills.length) {
-        skBox.appendChild(el("div", { class: "empty" }, "No confirmed skills matched."));
+      const tblBox = document.getElementById("hooks-table");
+      tblBox.replaceChildren();
+      if (!data.repos.length) {
+        tblBox.appendChild(el("div", { class: "empty" }, "Add a local git repository path above to inspect or install Forge's detached post-commit hook (saved in localStorage)."));
+        return;
+      }
+
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Repository", "Hook Status", "Details", "Actions"]) hr.appendChild(el("th", {}, h));
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+
+      const tbody = el("tbody");
+      for (const r of data.repos) {
+        const tr = el("tr");
+        tr.appendChild(el("td", { class: "mono" }, r.repo_root || r.input_path));
+        const stTd = el("td");
+        const stTone =
+          r.status === "detached" ? "emerald" : r.status === "legacy" ? "amber" : r.status === "invalid_repo" ? "rose" : "";
+        stTd.appendChild(el("span", { class: `badge ${stTone}` }, r.status));
+        if (r.stale_lock) stTd.appendChild(el("span", { class: "badge rose", style: "margin-left:6px;" }, "stale lock"));
+        tr.appendChild(stTd);
+
+        tr.appendChild(el("td", { class: "mono" }, r.error || r.command_preview || r.hook_path || "-"));
+
+        const actTd = el("td", { style: "display:flex; gap:6px; flex-wrap:wrap;" });
+        if (r.status !== "invalid_repo") {
+          const btnInstall = el(
+            "button",
+            { class: r.status === "detached" ? "" : "primary" },
+            r.status === "detached" ? "Reinstall" : "Install / Upgrade"
+          );
+          btnInstall.onclick = async () => {
+            await apiJson("/api/hooks/install", "POST", { repo_path: r.repo_root || r.input_path });
+            showToast(`Installed detached hook for ${r.repo_root || r.input_path}`);
+            await loadHooks();
+          };
+          actTd.appendChild(btnInstall);
+        }
+        const btnRm = el("button", { class: "danger" }, "Remove");
+        btnRm.onclick = () => {
+          removeSavedRepoPath(r.input_path);
+          loadHooks().catch((e) => showToast(e.message, true));
+        };
+        actTd.appendChild(btnRm);
+        tr.appendChild(actTd);
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      tblBox.appendChild(tbl);
+    }
+
+    async function loadEntities() {
+      const data = await apiJson("/api/entities");
+      const box = document.getElementById("entities-table");
+      box.replaceChildren();
+      if (!data.entities.length) {
+        box.appendChild(el("div", { class: "empty" }, "No entities mapped yet."));
         return;
       }
       const tbl = el("table");
       const thead = el("thead");
       const hr = el("tr");
-      for (const h of ["Skill", "Count", "Fails", "Weakness", "Evidence"]) hr.appendChild(el("th", {}, h));
+      for (const h of ["Entity", "Kind", "Memories", "Aliases", ""]) hr.appendChild(el("th", {}, h));
       thead.appendChild(hr);
       tbl.appendChild(thead);
+
       const tbody = el("tbody");
-      for (const sk of skData.skills) {
+      for (const ent of data.entities) {
         const tr = el("tr");
-        tr.appendChild(el("td", {}, sk.name));
-        tr.appendChild(el("td", {}, sk.memory_count));
-        tr.appendChild(el("td", {}, sk.failure_count));
-        tr.appendChild(el("td", {}, Number(sk.weakness_score).toFixed(2)));
-        tr.appendChild(el("td", {}, (sk.evidence_citations || []).slice(0, 2).join(", ")));
+        tr.appendChild(el("td", {}, ent.name));
+        tr.appendChild(el("td", { class: "mono" }, ent.kind));
+        tr.appendChild(el("td", { class: "mono" }, ent.memory_count));
+        tr.appendChild(el("td", { class: "mono" }, (ent.aliases || []).join(", ") || "-"));
+        const actTd = el("td");
+        const btnPick = el("button", {}, "Select as Duplicate");
+        btnPick.onclick = () => {
+          document.getElementById("merge-kind").value = ent.kind;
+          document.getElementById("merge-source").value = ent.name;
+          document.getElementById("merge-target").focus();
+        };
+        actTd.appendChild(btnPick);
+        tr.appendChild(actTd);
         tbody.appendChild(tr);
       }
       tbl.appendChild(tbody);
-      skBox.appendChild(tbl);
+      box.appendChild(tbl);
     }
 
-    async function refreshAll() {
-      await Promise.all([refreshStats(), loadProjects(), loadDrafts()]);
+    async function refreshCore() {
+      await Promise.all([refreshHeader(), loadProjects(), loadDrafts()]);
       await runSearch();
-      await loadTimelineAndSkills();
     }
 
     for (const btn of document.querySelectorAll(".tab-btn")) {
+      btn.onclick = () => switchTab(btn.dataset.tab);
+    }
+    for (const btn of document.querySelectorAll("[data-caller]")) {
       btn.onclick = () => {
-        for (const b of document.querySelectorAll(".tab-btn")) b.classList.remove("active");
-        for (const p of document.querySelectorAll(".panel")) p.classList.remove("active");
-        btn.classList.add("active");
-        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-        if (btn.dataset.tab === "drafts") loadDrafts();
-        if (btn.dataset.tab === "timeline") loadTimelineAndSkills();
+        activeCallerFilter = btn.dataset.caller || "";
+        for (const b of document.querySelectorAll("[data-caller]")) {
+          b.classList.toggle("active", b === btn);
+        }
+        loadActivity().catch((e) => showToast(e.message, true));
       };
     }
 
-    document.getElementById("btn-search").onclick = () => runSearch().catch((e) => alert(e.message));
-    document.getElementById("btn-ask").onclick = () => runAsk().catch((e) => alert(e.message));
+    document.getElementById("btn-refresh-drafts").onclick = () => loadDrafts().catch((e) => showToast(e.message, true));
+    document.getElementById("btn-search").onclick = () => runSearch().catch((e) => showToast(e.message, true));
+    document.getElementById("btn-ask").onclick = () => runAsk().catch((e) => showToast(e.message, true));
+    document.getElementById("toggle-breakdown").onchange = () => runSearch().catch((e) => showToast(e.message, true));
     document.getElementById("q-input").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
-    document.getElementById("btn-load-tl").onclick = () => loadTimelineAndSkills().catch((e) => alert(e.message));
-    document.getElementById("skills-weak-only").onchange = () => loadTimelineAndSkills();
 
-    refreshAll().catch((e) => console.error(e));
+    document.getElementById("btn-refresh-activity").onclick = () => loadActivity().catch((e) => showToast(e.message, true));
+    document.getElementById("activity-limit").onchange = () => loadActivity().catch((e) => showToast(e.message, true));
+
+    document.getElementById("btn-refresh-health").onclick = () => loadHealth().catch((e) => showToast(e.message, true));
+    document.getElementById("btn-repair-dry").onclick = async () => {
+      const r = await apiJson("/api/ops/repair", "POST", { dry_run: true });
+      renderOpsSummary("Index Repair Preview (Dry Run)", [
+        `Duplicates to remove: ${r.duplicates_removed}`,
+        `Orphans to remove:    ${r.orphans_removed}`,
+        `Vectors to backfill:  ${r.backfilled}`,
+        `Approved / Indexed:   ${r.total_approved} / ${r.total_indexed}`,
+      ], "amber");
+    };
+    document.getElementById("btn-repair").onclick = async () => {
+      const r = await apiJson("/api/ops/repair", "POST", { dry_run: false });
+      renderOpsSummary("Vector Index Repaired", [
+        `Duplicates removed: ${r.duplicates_removed}`,
+        `Orphans removed:    ${r.orphans_removed}`,
+        `Vectors backfilled: ${r.backfilled}`,
+        `Approved / Indexed: ${r.total_approved} / ${r.total_indexed}`,
+      ]);
+      showToast(`Repair complete: ${r.total_indexed}/${r.total_approved} vectors indexed`);
+      await Promise.all([loadHealth(), refreshHeader()]);
+    };
+    document.getElementById("btn-backup").onclick = async () => {
+      const b = await apiJson("/api/ops/backup", "POST", {});
+      renderOpsSummary("WAL-Safe Backup Complete", [
+        `Snapshot: ${b.sqlite_path}`,
+        `Size:     ${fmtBytes(b.size_bytes)}`,
+        `Memories: ${b.memory_count} (${b.exported_markdown_count} Markdown files)`,
+      ]);
+      showToast(`Saved backup ${b.filename}`);
+      await loadHealth();
+    };
+    document.getElementById("btn-run-eval").onclick = async () => {
+      const btn = document.getElementById("btn-run-eval");
+      btn.disabled = true;
+      btn.textContent = "Running Eval...";
+      try {
+        const evalPath = document.getElementById("eval-path-input").value.trim() || null;
+        const compareFts = document.getElementById("eval-compare-fts").checked;
+        const data = await apiJson("/api/ops/eval", "POST", {
+          eval_path: evalPath,
+          compare_fts: compareFts,
+        });
+        renderEvalTable(data);
+        showToast(`Eval complete: ${(data.hybrid.hit_at_1 * 100).toFixed(1)}% Hit@1, MRR ${data.hybrid.mrr}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run Retrieval Eval";
+      }
+    };
+
+    document.getElementById("btn-refresh-hooks").onclick = () => loadHooks().catch((e) => showToast(e.message, true));
+    document.getElementById("btn-hook-inspect").onclick = async () => {
+      const raw = document.getElementById("hook-repo-input").value.trim();
+      if (!raw) return showToast("Enter a local repository path first.", true);
+      addSavedRepoPath(raw);
+      document.getElementById("hook-repo-input").value = "";
+      await loadHooks();
+    };
+    document.getElementById("btn-hook-install").onclick = async () => {
+      const raw = document.getElementById("hook-repo-input").value.trim();
+      const proj = document.getElementById("hook-project-input").value.trim() || null;
+      if (!raw) return showToast("Enter a local repository path first.", true);
+      const res = await apiJson("/api/hooks/install", "POST", { repo_path: raw, project: proj });
+      addSavedRepoPath(res.repo_root || raw);
+      document.getElementById("hook-repo-input").value = "";
+      showToast(`Detached post-commit hook ready in ${res.repo_root}`);
+      await loadHooks();
+    };
+
+    document.getElementById("btn-refresh-entities").onclick = () => loadEntities().catch((e) => showToast(e.message, true));
+    document.getElementById("btn-entity-merge").onclick = async () => {
+      const source = document.getElementById("merge-source").value.trim();
+      const target = document.getElementById("merge-target").value.trim();
+      const kind = document.getElementById("merge-kind").value;
+      if (!source || !target) return showToast("Both duplicate source and target entity names are required.", true);
+      const res = await apiJson("/api/entities/merge", "POST", { source, target, kind });
+      document.getElementById("merge-source").value = "";
+      showToast(`Merged '${res.source_name}' -> '${res.target_name}' (${res.reindexed_memories} FTS refreshed)`);
+      await loadEntities();
+    };
+
+    refreshCore().catch((e) => showToast(e.message, true));
   </script>
 </body>
 </html>

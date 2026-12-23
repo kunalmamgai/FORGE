@@ -754,3 +754,33 @@ def test_search_telemetry_callers_wildcard_suppression_and_activity(
     assert act_res.exit_code == 0
     assert "BullMQ worker" in act_res.output
     assert "[deleted]" in act_res.output
+
+
+def test_rrf_k_25_rank_2_normalization_score(forge_service: MemoryService) -> None:
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Redis queue backoff timeout guide",
+            raw_content="Redis queue backoff Redis queue backoff worker timeout recovery.",
+            memory_type=MemoryType.LEARNING.value,
+            project="worker",
+            evidence=[parse_evidence_spec("file:worker.ts", "worker")],
+        )
+    )
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Redis queue backoff secondary note",
+            raw_content="Brief mention of Redis queue.",
+            memory_type=MemoryType.LEARNING.value,
+            project="worker",
+            evidence=[parse_evidence_spec("file:other.ts", "worker")],
+        )
+    )
+
+    assert forge_service.config.retrieval.rrf_k == 25
+    hits = forge_service.search("Redis queue", mode="fts", caller="cli")
+    assert len(hits) == 2
+    assert hits[0].breakdown.fts_rank == 1
+    assert hits[0].breakdown.fts_score == 1.0
+    assert hits[1].breakdown.fts_rank == 2
+    assert hits[1].breakdown.fts_score == round(26.0 / 27.0, 4)
+    assert hits[1].breakdown.fts_score == pytest.approx(26.0 / 27.0, abs=1e-4)

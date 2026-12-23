@@ -1,4 +1,4 @@
-"""Personal retrieval evaluation harness (Hit@5, Hit@10, MRR, p50/p95 latency)."""
+"""Personal retrieval evaluation harness (Hit@1, Hit@5, Hit@10, MRR, p50/p95 latency)."""
 
 from __future__ import annotations
 
@@ -20,11 +20,15 @@ class EvalCaseResult:
     expected_ids: list[str]
     expected_titles: list[str]
     retrieved_ids: list[str]
+    hit_at_1: bool
     hit_at_5: bool
     hit_at_10: bool
     reciprocal_rank: float
     top_has_evidence: bool
     latency_ms: float
+    matched_rank: int | None = None
+    top_hit_id: str | None = None
+    top_hit_title: str | None = None
 
 
 @dataclass
@@ -32,6 +36,7 @@ class EvalReport:
     """Aggregate retrieval benchmark metrics."""
 
     total_cases: int
+    hit_at_1: float
     hit_at_5: float
     hit_at_10: float
     mrr: float
@@ -78,11 +83,15 @@ def run_eval_file(retriever: HybridRetriever, dataset_path: Path) -> EvalReport:
                 expected_ids=expected_ids,
                 expected_titles=expected_titles,
                 retrieved_ids=[h.memory.id for h in hits],
+                hit_at_1=first_match_rank == 1,
                 hit_at_5=first_match_rank is not None and first_match_rank <= 5,
                 hit_at_10=first_match_rank is not None and first_match_rank <= 10,
                 reciprocal_rank=round(rr, 4),
                 top_has_evidence=bool(hits and hits[0].artifacts),
                 latency_ms=round(elapsed_ms, 3),
+                matched_rank=first_match_rank,
+                top_hit_id=hits[0].memory.id if hits else None,
+                top_hit_title=hits[0].memory.title if hits else None,
             )
         )
 
@@ -92,6 +101,7 @@ def run_eval_file(retriever: HybridRetriever, dataset_path: Path) -> EvalReport:
 
     return EvalReport(
         total_cases=len(case_results),
+        hit_at_1=round(sum(1 for c in case_results if c.hit_at_1) / n, 4),
         hit_at_5=round(sum(1 for c in case_results if c.hit_at_5) / n, 4),
         hit_at_10=round(sum(1 for c in case_results if c.hit_at_10) / n, 4),
         mrr=round(sum(c.reciprocal_rank for c in case_results) / n, 4),

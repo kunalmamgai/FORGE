@@ -45,6 +45,8 @@ hook_app = typer.Typer(help="Install or remove non-blocking git post-commit hook
 app.add_typer(hook_app, name="hook")
 entity_app = typer.Typer(help="Inspect and merge duplicate graph entities.")
 app.add_typer(entity_app, name="entity")
+autostart_app = typer.Typer(help="Manage hidden background startup for `forge serve`.")
+app.add_typer(autostart_app, name="autostart")
 console = Console()
 
 
@@ -904,6 +906,7 @@ def eval_cmd(
     console.print(
         Panel.fit(
             f"Cases: {report.total_cases}\n"
+            f"Hit@1:  {report.hit_at_1:.2%}\n"
             f"Hit@5:  {report.hit_at_5:.2%}\n"
             f"Hit@10: {report.hit_at_10:.2%}\n"
             f"MRR:    {report.mrr:.3f}\n"
@@ -1027,6 +1030,102 @@ def entity_merge(
         f"[green]Merged entity[/green] '{res.source_name}' -> '{res.target_name}' ({res.kind})\n"
         f"  Repointed links: {res.merged_links} | Deduplicated links: {res.deduplicated_links} | "
         f"FTS refreshed: {res.reindexed_memories}"
+    )
+
+
+@autostart_app.command("install")
+def autostart_install(
+    port: int = typer.Option(8765, "--port", min=1, max=65535, help="Local HTTP port."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Loopback bind host."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview generated launcher without writing to startup folder."
+    ),
+) -> None:
+    """Install a hidden background startup launcher for `forge serve`."""
+    from forge.services.autostart import install_autostart
+
+    try:
+        res = install_autostart(
+            host=host,
+            port=port,
+            home_dir=_state.home_dir,
+            db_path=_state.db_path,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Autostart install failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    mode = "Dry Run" if res.dry_run else "Installed"
+    console.print(
+        Panel.fit(
+            f"[bold green]Forge Autostart ({mode})[/bold green]\n"
+            f"Platform:  {res.platform}\n"
+            f"Launcher:  {res.launcher_path}\n"
+            f"Bind URL:  http://{res.host}:{res.port}\n"
+            f"Command:   {res.command_preview}",
+            title="Forge Autostart",
+        )
+    )
+
+
+@autostart_app.command("uninstall")
+def autostart_uninstall(
+    port: int = typer.Option(8765, "--port", min=1, max=65535),
+    host: str = typer.Option("127.0.0.1", "--host"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview removal without deleting the launcher file."
+    ),
+) -> None:
+    """Remove Forge's hidden background startup launcher."""
+    from forge.services.autostart import uninstall_autostart
+
+    try:
+        res = uninstall_autostart(host=host, port=port, dry_run=dry_run)
+    except ValueError as exc:
+        console.print(f"[red]Autostart uninstall failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    label = "Dry Run" if res.dry_run else "Removed"
+    console.print(
+        f"[yellow]Forge Autostart ({label}):[/yellow] {res.launcher_path}"
+    )
+
+
+@autostart_app.command("status")
+def autostart_status_cmd(
+    port: int = typer.Option(8765, "--port", min=1, max=65535, help="Local HTTP port."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Loopback bind host."),
+) -> None:
+    """Check Startup launcher status and whether 127.0.0.1:<port> is currently listening."""
+    from forge.services.autostart import autostart_status
+
+    try:
+        st = autostart_status(
+            host=host,
+            port=port,
+            home_dir=_state.home_dir,
+            db_path=_state.db_path,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Autostart status failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    install_text = "[green]installed[/green]" if st.installed else "[yellow]not installed[/yellow]"
+    listen_text = (
+        f"[green]listening[/green] ({st.host}:{st.port})"
+        if st.listening
+        else f"[yellow]not listening[/yellow] ({st.host}:{st.port})"
+    )
+    console.print(
+        Panel.fit(
+            f"Platform:          {st.platform}\n"
+            f"Startup launcher:  {install_text}\n"
+            f"Launcher path:     {st.launcher_path}\n"
+            f"Server endpoint:   {listen_text}\n"
+            f"Command preview:   {st.command_preview}",
+            title="Forge Autostart Status",
+        )
     )
 
 

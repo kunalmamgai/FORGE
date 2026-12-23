@@ -36,6 +36,20 @@ class HookResult:
     command_preview: str = ""
 
 
+@dataclass
+class HookStatus:
+    """Inspection result for a repository's Forge post-commit hook."""
+
+    repo_path: Path
+    repo_root: Path | None
+    hook_path: Path | None
+    status: str  # "detached" | "legacy" | "none" | "invalid_repo"
+    stale_lock: bool = False
+    has_other_hooks: bool = False
+    command_preview: str = ""
+    error: str | None = None
+
+
 def normalize_hook_path(raw_path: Path | str) -> Path:
     """Resolve a path safely, normalizing MSYS `/c/...` paths on Windows."""
     text = str(raw_path).strip()
@@ -419,4 +433,104 @@ def uninstall_git_hook(repo_path: Path) -> HookResult:
         hook_path=hook_path,
         installed=False,
         preserved_existing=True,
+    )
+
+
+def inspect_git_hook(repo_path: Path | str, *, stale_seconds: int = 60) -> HookStatus:
+    """Inspect a local Git repository for Forge's post-commit hook and lock health."""
+    resolved = normalize_hook_repo_path(repo_path)
+    if not resolved.exists() or not resolved.is_dir():
+        return HookStatus(
+            repo_path=resolved,
+            repo_root=None,
+            hook_path=None,
+            status="invalid_repo",
+            error=f"Directory does not exist: {resolved}",
+        )
+    if not (resolved / ".git").exists():
+        return HookStatus(
+            repo_path=resolved,
+            repo_root=None,
+            hook_path=None,
+            status="invalid_repo",
+            error=f"Directory does not contain .git: {resolved}",
+        )
+
+    try:
+        repo_root, git_dir = _resolve_git_paths(resolved)
+    except Exception as exc:
+        return HookStatus(
+            repo_path=resolved,
+            repo_root=None,
+            hook_path=None,
+            status="invalid_repo",
+            error=str(exc),
+        )
+
+    hook_path = git_dir / "hooks" / "post-commit"
+    lock_path = git_dir / "forge-hook.lock"
+    stale_lock = False
+    if lock_path.exists():
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+            raw_pid = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            pid = int(raw_pid) if raw_pid.isdigit() else 0
+            stale_lock = age >= stale_seconds or not _is_pid_running(pid)
+        except OSError:
+            stale_lock = True
+
+    if not hook_path.exists():
+        return HookStatus(
+            repo_path=resolved,
+            repo_root=repo_root,
+            hook_path=hook_path,
+            status="none",
+            stale_lock=stale_lock,
+        )
+
+    text = hook_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    block_match = _BLOCK_RE.search(text)
+    stripped_other = _BLOCK_RE.sub("\n", text).strip()
+    has_other_hooks = any(
+        ln.strip() and not ln.strip().startswith("#!") for ln in stripped_other.splitlines()
+    )
+
+    if block_match:
+        block_body = block_match.group(0)
+        preview_lines = [
+            ln.strip()
+            for ln in block_body.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        preview = preview_lines[0] if preview_lines else ""
+        status = "detached" if ("hook run" in block_body and "--detach" in block_body) else "legacy"
+        return HookStatus(
+            repo_path=resolved,
+            repo_root=repo_root,
+            hook_path=hook_path,
+            status=status,
+            stale_lock=stale_lock,
+            has_other_hooks=has_other_hooks,
+            command_preview=preview,
+        )
+
+    # Fallback detection if older un-delimited Forge invocation exists
+    if "forge" in text and "hook run" in text:
+        status = "detached" if "--detach" in text else "legacy"
+        return HookStatus(
+            repo_path=resolved,
+            repo_root=repo_root,
+            hook_path=hook_path,
+            status=status,
+            stale_lock=stale_lock,
+            has_other_hooks=has_other_hooks,
+        )
+
+    return HookStatus(
+        repo_path=resolved,
+        repo_root=repo_root,
+        hook_path=hook_path,
+        status="none",
+        stale_lock=stale_lock,
+        has_other_hooks=has_other_hooks,
     )

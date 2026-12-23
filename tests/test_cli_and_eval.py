@@ -20,7 +20,7 @@ def test_cli_version_flag() -> None:
     res_long = runner.invoke(app, ["--version"])
     assert res_long.exit_code == 0
     assert res_long.output.strip() == f"forge {__version__}"
-    assert "0.2.2" in res_long.output
+    assert "0.3.0" in res_long.output
 
     res_short = runner.invoke(app, ["-V"])
     assert res_short.exit_code == 0
@@ -129,7 +129,76 @@ def test_eval_harness_computes_hit_at_5_and_mrr(
 
     report = run_eval_file(forge_service.retriever, eval_path)
     assert report.total_cases == 2
+    assert report.hit_at_1 == 1.0
     assert report.hit_at_5 == 1.0
     assert report.hit_at_10 == 1.0
     assert report.mrr == 1.0
     assert report.evidence_rate == 1.0
+
+
+def test_autostart_dry_run_and_temp_startup_dir(tmp_path: Path) -> None:
+    from forge.services.autostart import autostart_status, install_autostart, uninstall_autostart
+
+    startup_dir = tmp_path / "Startup"
+    spaced_exe = str(tmp_path / "Program Files" / "Forge Tools" / "forge.exe")
+
+    dry = install_autostart(
+        port=8765,
+        startup_dir=startup_dir,
+        platform_name="win32",
+        forge_cmd=[spaced_exe],
+        dry_run=True,
+    )
+    assert dry.dry_run is True
+    assert not dry.launcher_path.exists()
+    assert f'""{spaced_exe}"" serve --host 127.0.0.1 --port 8765' in dry.launcher_content
+    assert ", 0, False" in dry.launcher_content
+
+    installed = install_autostart(
+        port=8765,
+        startup_dir=startup_dir,
+        platform_name="win32",
+        forge_cmd=[spaced_exe],
+        dry_run=False,
+    )
+    assert installed.installed is True
+    assert installed.launcher_path.exists()
+
+    st_up = autostart_status(
+        port=8765,
+        startup_dir=startup_dir,
+        platform_name="win32",
+        forge_cmd=[spaced_exe],
+        listening_probe=lambda _h, _p: True,
+    )
+    assert st_up.installed is True
+    assert st_up.listening is True
+
+    posix_dry = install_autostart(
+        port=8765,
+        startup_dir=tmp_path / "systemd",
+        platform_name="linux",
+        forge_cmd=["/usr/local/bin/forge"],
+        dry_run=True,
+    )
+    assert posix_dry.launcher_path.name == "forge-serve.service"
+    expected_exec = "ExecStart=/usr/local/bin/forge serve --host 127.0.0.1 --port 8765"
+    assert expected_exec in posix_dry.launcher_content
+
+    removed = uninstall_autostart(
+        port=8765,
+        startup_dir=startup_dir,
+        platform_name="win32",
+        dry_run=False,
+    )
+    assert removed.installed is False
+    assert not installed.launcher_path.exists()
+
+    cli_dry = runner.invoke(app, ["autostart", "install", "--port", "8765", "--dry-run"])
+    assert cli_dry.exit_code == 0, cli_dry.output
+    assert "Dry Run" in cli_dry.output
+
+    cli_status = runner.invoke(app, ["autostart", "status", "--port", "65432"])
+    assert cli_status.exit_code == 0, cli_status.output
+    assert "Startup launcher" in cli_status.output
+    assert "65432" in cli_status.output
