@@ -42,7 +42,7 @@ class LLMConfig(BaseModel):
 class RetrievalConfig(BaseModel):
     """Configuration for hybrid FTS5 + vector + metadata ranking."""
 
-    rrf_k: int = 60
+    rrf_k: int = 25
     fts_weight: float = 1.0
     vector_weight: float = 1.0
     recency_weight: float = 0.25
@@ -53,9 +53,9 @@ class RetrievalConfig(BaseModel):
     superseded_multiplier: float = 0.5
     type_multipliers: dict[str, float] = Field(
         default_factory=lambda: {
-            "decision": 1.25,
-            "bug": 1.20,
-            "learning": 1.10,
+            "decision": 1.15,
+            "bug": 1.15,
+            "learning": 1.12,
             "note": 1.00,
             "commit": 0.60,
         }

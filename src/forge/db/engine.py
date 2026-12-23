@@ -7,11 +7,12 @@ import sqlite3
 import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from forge.config import canonicalize_entity_name
@@ -24,6 +25,7 @@ from forge.db.models import (
     MemoryArtifact,
     MemoryEmbedding,
     MemoryEntity,
+    MemoryStatus,
 )
 
 try:
@@ -151,9 +153,110 @@ class DatabaseManager:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS ix_memory_links_target_id ON memory_links (target_id);"
             )
+
+            search_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(search_logs);").fetchall()
+            }
+            if "caller" not in search_cols:
+                conn.execute(
+                    "ALTER TABLE search_logs ADD COLUMN caller TEXT NOT NULL DEFAULT 'unknown';"
+                )
+            if "returned_memory_ids" not in search_cols:
+                conn.execute("ALTER TABLE search_logs ADD COLUMN returned_memory_ids TEXT;")
+            if "top_score" not in search_cols:
+                conn.execute("ALTER TABLE search_logs ADD COLUMN top_score REAL;")
             conn.execute(
                 """
-                INSERT INTO forge_meta(key, value) VALUES ('schema_version', '3')
+                CREATE INDEX IF NOT EXISTS ix_search_logs_caller_created_at
+                ON search_logs (caller, created_at);
+                """
+            )
+
+            # Deduplicate memory_embeddings before adding unique index (keeping newest/referenced)
+            dup_mids = [
+                row["memory_id"]
+                for row in conn.execute(
+                    """
+                    SELECT memory_id
+                    FROM memory_embeddings
+                    GROUP BY memory_id
+                    HAVING COUNT(*) > 1;
+                    """
+                ).fetchall()
+            ]
+            for mid in dup_mids:
+                emb_rows = conn.execute(
+                    """
+                    SELECT id, rowid
+                    FROM memory_embeddings
+                    WHERE memory_id = ?
+                    ORDER BY created_at DESC, rowid DESC;
+                    """,
+                    (mid,),
+                ).fetchall()
+                if not emb_rows:
+                    continue
+                mem_row = conn.execute(
+                    "SELECT embedding_id FROM memories WHERE id = ?;", (mid,)
+                ).fetchone()
+                keep_id = emb_rows[0]["id"]
+                if mem_row and mem_row["embedding_id"] in {r["id"] for r in emb_rows}:
+                    keep_id = mem_row["embedding_id"]
+                # Update parent reference before deleting redundant child rows
+                conn.execute(
+                    "UPDATE memories SET embedding_id = ? WHERE id = ?;",
+                    (keep_id, mid),
+                )
+                conn.execute(
+                    "DELETE FROM memory_embeddings WHERE memory_id = ? AND id != ?;",
+                    (mid, keep_id),
+                )
+
+            conn.execute(
+                """
+                UPDATE memories
+                SET embedding_id = NULL
+                WHERE embedding_id IS NOT NULL
+                  AND embedding_id NOT IN (SELECT id FROM memory_embeddings);
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_memory_embeddings_memory_id
+                ON memory_embeddings (memory_id);
+                """
+            )
+
+            if self.vec_enabled:
+                has_vec = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec';"
+                ).fetchone()
+                if has_vec:
+                    orphan_vec_ids = [
+                        row["memory_id"]
+                        for row in conn.execute(
+                            """
+                            SELECT v.memory_id
+                            FROM memories_vec v
+                            WHERE v.memory_id NOT IN (
+                                SELECT me.memory_id
+                                FROM memory_embeddings me
+                                JOIN memories m ON m.id = me.memory_id
+                                WHERE m.status = ?
+                                  AND m.deleted_at IS NULL
+                            );
+                            """,
+                            (MemoryStatus.APPROVED.value,),
+                        ).fetchall()
+                    ]
+                    for orphan_mid in orphan_vec_ids:
+                        conn.execute(
+                            "DELETE FROM memories_vec WHERE memory_id = ?;", (orphan_mid,)
+                        )
+
+            conn.execute(
+                """
+                INSERT INTO forge_meta(key, value) VALUES ('schema_version', '4')
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
                 """
             )
@@ -221,6 +324,7 @@ class DatabaseManager:
         with self.raw_connection() as conn:
             if not self.vec_enabled:
                 return False
+            # vec0 virtual tables with text PK reject INSERT OR REPLACE; always DELETE + INSERT.
             for memory_id, vec in valid:
                 conn.execute("DELETE FROM memories_vec WHERE memory_id = ?;", (memory_id,))
                 conn.execute(
@@ -238,24 +342,59 @@ class DatabaseManager:
         embedding_version: str,
         chunking_strategy: str,
     ) -> int:
-        """Persist MemoryEmbedding rows, update Memory.embedding_id, and sync `memories_vec`."""
-        valid = [(mid, thash, vec) for mid, thash, vec in items if vec]
+        """Upsert MemoryEmbedding rows idempotently, update Memory.embedding_id, and sync vec0."""
+        deduped_map: dict[str, tuple[str, str, list[float]]] = {}
+        for mid, thash, vec in items:
+            if vec:
+                deduped_map[mid] = (mid, thash, vec)
+        valid = list(deduped_map.values())
         if not valid:
             return 0
         dim = len(valid[0][2])
+        now = datetime.now(UTC)
         with self.session() as sess:
             for mid, thash, vec in valid:
-                emb_row = MemoryEmbedding(
-                    memory_id=mid,
-                    model_name=model_name,
-                    vector_dim=dim,
-                    embedding_version=embedding_version,
-                    chunking_strategy=chunking_strategy,
-                    text_hash=thash,
-                    vector_blob=pack_vector(vec),
-                )
-                sess.add(emb_row)
-                sess.flush()
+                blob = pack_vector(vec)
+                emb_row = sess.exec(
+                    select(MemoryEmbedding).where(MemoryEmbedding.memory_id == mid)
+                ).first()
+                if emb_row is not None:
+                    emb_row.model_name = model_name
+                    emb_row.vector_dim = dim
+                    emb_row.embedding_version = embedding_version
+                    emb_row.chunking_strategy = chunking_strategy
+                    emb_row.text_hash = thash
+                    emb_row.vector_blob = blob
+                    emb_row.created_at = now
+                    sess.add(emb_row)
+                else:
+                    emb_row = MemoryEmbedding(
+                        memory_id=mid,
+                        model_name=model_name,
+                        vector_dim=dim,
+                        embedding_version=embedding_version,
+                        chunking_strategy=chunking_strategy,
+                        text_hash=thash,
+                        vector_blob=blob,
+                        created_at=now,
+                    )
+                    try:
+                        with sess.begin_nested():
+                            sess.add(emb_row)
+                            sess.flush()
+                    except IntegrityError:
+                        emb_row = sess.exec(
+                            select(MemoryEmbedding).where(MemoryEmbedding.memory_id == mid)
+                        ).one()
+                        emb_row.model_name = model_name
+                        emb_row.vector_dim = dim
+                        emb_row.embedding_version = embedding_version
+                        emb_row.chunking_strategy = chunking_strategy
+                        emb_row.text_hash = thash
+                        emb_row.vector_blob = blob
+                        emb_row.created_at = now
+                        sess.add(emb_row)
+                        sess.flush()
                 db_mem = sess.get(Memory, mid)
                 if db_mem is not None:
                     db_mem.embedding_id = emb_row.id
@@ -329,15 +468,40 @@ class DatabaseManager:
 
     def delete_vec_embedding(self, memory_id: str) -> None:
         """Delete a memory vector if `memories_vec` exists."""
+        self.delete_vec_embeddings_batch([memory_id])
+
+    def list_vec_memory_ids(self) -> set[str]:
+        """Return all `memory_id` keys currently stored in `memories_vec`."""
         with self.raw_connection() as conn:
             if not self.vec_enabled:
-                return
+                return set()
             exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec';"
             ).fetchone()
-            if exists:
-                conn.execute("DELETE FROM memories_vec WHERE memory_id = ?;", (memory_id,))
-                conn.commit()
+            if not exists:
+                return set()
+            rows = conn.execute("SELECT memory_id FROM memories_vec;").fetchall()
+            return {str(row["memory_id"]) for row in rows}
+
+    def delete_vec_embeddings_batch(self, memory_ids: list[str]) -> int:
+        """Delete multiple memory vectors from `memories_vec` if present."""
+        unique_ids = [mid for mid in dict.fromkeys(memory_ids) if mid]
+        if not unique_ids:
+            return 0
+        with self.raw_connection() as conn:
+            if not self.vec_enabled:
+                return 0
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec';"
+            ).fetchone()
+            if not exists:
+                return 0
+            deleted = 0
+            for memory_id in unique_ids:
+                cur = conn.execute("DELETE FROM memories_vec WHERE memory_id = ?;", (memory_id,))
+                deleted += cur.rowcount or 0
+            conn.commit()
+            return deleted
 
     def sync_memory_fts(self, memory_id: str) -> None:
         """Refresh the FTS5 index document for a single Memory and its linked graph nodes."""

@@ -6,11 +6,16 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
+from sqlmodel import Session, select
 
 from forge import __version__
 from forge.config import ForgeConfig, load_config
 from forge.db.models import (
+    ArtifactKind,
+    Entity,
+    EntityKind,
     EntityLinkStatus,
+    Memory,
     MemoryStatus,
     MemoryType,
     Outcome,
@@ -101,6 +106,51 @@ def _format_hit_for_mcp(hit: SearchHit) -> dict[str, Any]:
     }
 
 
+def _resolve_propose_project(
+    svc: MemoryService,
+    raw_project: str | None,
+    artifacts: list[str] | None,
+) -> str | None:
+    """Normalize explicit project or infer from `repo:`/`commit:` with canonical casing."""
+    candidate = raw_project.strip() if raw_project and raw_project.strip() else None
+    if candidate is None:
+        for raw_ev in artifacts or []:
+            ev_text = str(raw_ev).strip()
+            if not ev_text:
+                continue
+            spec = parse_evidence_spec(ev_text, default_project=None)
+            if (
+                spec.kind in {ArtifactKind.COMMIT.value, ArtifactKind.REPO.value}
+                and spec.repo
+                and spec.repo.strip()
+            ):
+                candidate = spec.repo.strip()
+                break
+    if candidate is None:
+        return None
+
+    low = candidate.lower()
+    with Session(svc.db.engine) as sess:
+        existing_ent = sess.exec(
+            select(Entity).where(
+                Entity.kind == EntityKind.PROJECT.value,
+                Entity.canonical_name == low,
+            )
+        ).first()
+        if existing_ent is not None:
+            return existing_ent.name
+        existing_projects = sess.exec(
+            select(Memory.project).where(
+                Memory.deleted_at.is_(None),
+                Memory.project.is_not(None),
+            )
+        ).all()
+        for proj in existing_projects:
+            if proj and proj.strip().lower() == low:
+                return proj.strip()
+    return candidate
+
+
 def create_mcp_server(
     service: MemoryService | None = None,
     config: ForgeConfig | None = None,
@@ -139,7 +189,13 @@ def create_mcp_server(
             statuses=MCP_ALLOWED_STATUSES,
             visibilities=MCP_ALLOWED_VISIBILITIES,
         )
-        hits = svc.search(query, limit=clamped_limit, filters=filters, mode="hybrid")
+        hits = svc.search(
+            query,
+            limit=clamped_limit,
+            filters=filters,
+            mode="hybrid",
+            caller="mcp",
+        )
         return {
             "query": query,
             "count": len(hits),
@@ -213,6 +269,7 @@ def create_mcp_server(
             topic,
             limit=clamped_limit,
             visibilities=MCP_ALLOWED_VISIBILITIES,
+            caller="mcp",
         )
         return {
             "topic": topic,
@@ -246,18 +303,23 @@ def create_mcp_server(
         else:
             resolved_outcome = Outcome.UNKNOWN.value
 
+        resolved_project = _resolve_propose_project(svc, project, artifacts)
         ev_specs = [
-            parse_evidence_spec(str(ev), default_project=project)
+            parse_evidence_spec(str(ev), default_project=resolved_project)
             for ev in (artifacts or [])
             if str(ev).strip()
         ]
+        if resolved_project:
+            for spec in ev_specs:
+                if spec.repo and spec.repo.strip().lower() == resolved_project.lower():
+                    spec.repo = resolved_project
         resolved_raw = raw_content.strip() if raw_content and raw_content.strip() else title.strip()
 
         draft = ParsedMemoryDraft(
             title=title.strip(),
             raw_content=resolved_raw,
             memory_type=resolved_type,
-            project=project.strip() if project else None,
+            project=resolved_project,
             what_happened=what_happened,
             fix=fix,
             lesson=lesson,

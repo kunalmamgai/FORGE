@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -181,6 +182,8 @@ def test_detached_hook_worker_lock_and_hook_log_cap(
     assert run_hook_ingest(repo, home_dir=home, db_path=db) is False
     assert lock_file.exists()
     lock_file.unlink()
+    assert "--limit" in captured_calls[0]["cmd"]
+    assert "5" in captured_calls[0]["cmd"]
 
     # Errors in hook worker must be logged to ~/.forge/hook.log with timestamp and repo name
     missing_repo = tmp_path / "not-a-git-repo"
@@ -196,3 +199,42 @@ def test_detached_hook_worker_lock_and_hook_log_cap(
     for idx in range(60):
         append_hook_log(home, f"entry-{idx} " + ("x" * 120), max_bytes=1024)
     assert log_path.stat().st_size <= 1024
+
+
+def test_hook_ingest_captures_burst_commits_with_limit_5(tmp_path: Path) -> None:
+    repo = tmp_path / "burst-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Kunal Dev")
+    _git(repo, "config", "user.email", "kunal@example.com")
+
+    home = tmp_path / ".forge_burst"
+    db = home / "forge.db"
+    assert runner.invoke(app, ["--home", str(home), "--db", str(db), "init"]).exit_code == 0
+    cfg_file = home / "config.toml"
+    cfg_file.write_text(
+        cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
+        encoding="utf-8",
+    )
+
+    for idx in range(1, 4):
+        (repo / f"file_{idx}.py").write_text(f"val = {idx}\n", encoding="utf-8")
+        _git(repo, "add", f"file_{idx}.py")
+        _git(repo, "commit", "-m", f"feat: burst commit {idx}")
+
+    # Default limit=5 captures all 3 rapid commits in one hook run and deduplicates on re-run
+    assert run_hook_ingest(repo, project="burst-repo", home_dir=home, db_path=db) is True
+    assert run_hook_ingest(repo, project="burst-repo", home_dir=home, db_path=db) is True
+
+    res = runner.invoke(
+        app,
+        ["--home", str(home), "--db", str(db), "search", "burst commit", "--json"],
+    )
+    assert res.exit_code == 0
+    items = json.loads(res.output)
+    titles = {item["title"] for item in items}
+    assert titles == {
+        "feat: burst commit 1",
+        "feat: burst commit 2",
+        "feat: burst commit 3",
+    }

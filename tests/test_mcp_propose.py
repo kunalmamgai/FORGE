@@ -139,3 +139,71 @@ async def test_mcp_propose_memory_outcome_defaults_and_overrides(
     stored_partial = forge_service.get_memory(explicit_partial["memory_id"])
     assert stored_partial is not None
     assert stored_partial.memory.outcome == "partial"
+
+
+@pytest.mark.asyncio
+async def test_mcp_propose_memory_infers_and_canonicalizes_project(
+    forge_service: MemoryService,
+) -> None:
+    from forge.ingest.normalize import ParsedMemoryDraft, parse_evidence_spec
+
+    # Seed existing project with mixed casing so canonical lookup preserves casing
+    forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Initial portfolio architecture",
+            raw_content="Set up portfolio layout.",
+            project="Personal_Portfolio",
+            evidence=[
+                parse_evidence_spec("commit:Personal_Portfolio@abc1234", "Personal_Portfolio")
+            ],
+        )
+    )
+    mcp = create_mcp_server(service=forge_service)
+
+    # Omitted project inferred from commit:<repo>@<sha> and canonicalized to Personal_Portfolio
+    inferred_commit = _decode(
+        await mcp.call_tool(
+            "propose_memory",
+            {
+                "title": "Fix Bento card hover jitter",
+                "memory_type": "bug",
+                "fix": "Locked desktop card min-height.",
+                "artifacts": ["commit:personal_portfolio@6063fa4", "file:src/Skills.tsx"],
+            },
+        )
+    )
+    m1 = forge_service.get_memory(inferred_commit["memory_id"])
+    assert m1 is not None
+    assert m1.memory.project == "Personal_Portfolio"
+    assert all(a.repo == "Personal_Portfolio" for a in m1.artifacts)
+
+    # Whitespace-only project inferred from repo:<name>
+    inferred_repo = _decode(
+        await mcp.call_tool(
+            "propose_memory",
+            {
+                "title": "BullMQ worker pool isolation",
+                "memory_type": "learning",
+                "project": "   ",
+                "artifacts": ["repo:tableturn", "file:server/worker.ts"],
+            },
+        )
+    )
+    m2 = forge_service.get_memory(inferred_repo["memory_id"])
+    assert m2 is not None
+    assert m2.memory.project == "tableturn"
+
+    # File-only artifact with no project leaves project as None
+    no_proj = _decode(
+        await mcp.call_tool(
+            "propose_memory",
+            {
+                "title": "Standalone shell note",
+                "memory_type": "learning",
+                "artifacts": ["file:notes.md"],
+            },
+        )
+    )
+    m3 = forge_service.get_memory(no_proj["memory_id"])
+    assert m3 is not None
+    assert m3.memory.project is None

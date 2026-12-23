@@ -230,18 +230,20 @@ def launch_detached_hook_worker(
     project: str | None = None,
     home_dir: Path | None = None,
     db_path: Path | None = None,
+    limit: int = 5,
 ) -> int:
     """Spawn a detached Python worker running `forge hook run` and return its PID."""
     resolved_repo = normalize_hook_repo_path(repo_path)
     resolved_home = normalize_hook_path(home_dir) if home_dir is not None else None
     resolved_db = normalize_hook_path(db_path) if db_path is not None else None
+    resolved_limit = max(1, int(limit))
 
     cmd = [sys.executable, "-m", "forge.cli"]
     if resolved_home is not None:
         cmd.extend(["--home", str(resolved_home)])
     if resolved_db is not None:
         cmd.extend(["--db", str(resolved_db)])
-    cmd.extend(["hook", "run", str(resolved_repo)])
+    cmd.extend(["hook", "run", str(resolved_repo), "--limit", str(resolved_limit)])
     if project:
         cmd.extend(["--project", project])
 
@@ -283,12 +285,14 @@ def run_hook_ingest(
     project: str | None = None,
     home_dir: Path | None = None,
     db_path: Path | None = None,
+    limit: int = 5,
     stale_seconds: int = 60,
 ) -> bool:
-    """Execute locked single-commit git ingestion in the worker process, logging errors."""
+    """Execute locked git ingestion in the worker process, logging errors."""
     resolved_input = normalize_hook_repo_path(repo_path)
     resolved_home = normalize_hook_path(home_dir) if home_dir is not None else None
     resolved_db = normalize_hook_path(db_path) if db_path is not None else None
+    resolved_limit = max(1, int(limit))
     repo_label = project or resolved_input.name or str(resolved_input)
 
     try:
@@ -312,7 +316,7 @@ def run_hook_ingest(
         cfg = load_config(home_dir=resolved_home, db_path=resolved_db)
         resolved_home = cfg.resolved_home()
         svc = MemoryService(cfg)
-        svc.ingest_git(repo_root, project=project, limit=1)
+        svc.ingest_git(repo_root, project=project, limit=resolved_limit)
         return True
     except Exception as exc:
         append_hook_log(

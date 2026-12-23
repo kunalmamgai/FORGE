@@ -239,10 +239,11 @@ def test_type_multipliers_boost_decisions_and_bugs_over_commits_and_explain(
     ).hydrated.memory.id
 
     hits = forge_service.search("Redis cache pool", limit=5)
-    assert [h.memory.id for h in hits] == [decision_id, bug_id, commit_id]
+    assert {h.memory.id for h in hits[:2]} == {decision_id, bug_id}
+    assert hits[2].memory.id == commit_id
     by_id = {h.memory.id: h for h in hits}
-    assert by_id[decision_id].breakdown.type_multiplier == 1.25
-    assert by_id[bug_id].breakdown.type_multiplier == 1.20
+    assert by_id[decision_id].breakdown.type_multiplier == 1.15
+    assert by_id[bug_id].breakdown.type_multiplier == 1.15
     assert by_id[commit_id].breakdown.type_multiplier == 0.60
 
     # Verify CLI --explain prints type multiplier alongside ranking breakdown
@@ -280,8 +281,81 @@ def test_type_multipliers_boost_decisions_and_bugs_over_commits_and_explain(
     )
     explain_res = runner.invoke(app, [*base, "search", "Router", "--explain"])
     assert explain_res.exit_code == 0
-    assert "type=1.25" in explain_res.output
+    assert "type=1.15" in explain_res.output
     assert "type=0.6" in explain_res.output
+
+
+def test_ranking_calibration_exact_learning_beats_weaker_decision(
+    forge_service: MemoryService,
+) -> None:
+    assert forge_service.config.retrieval.rrf_k == 25
+    assert forge_service.config.retrieval.type_multipliers == {
+        "decision": 1.15,
+        "bug": 1.15,
+        "learning": 1.12,
+        "note": 1.00,
+        "commit": 0.60,
+    }
+    now = datetime.now(UTC)
+
+    class _UploadVecProvider:
+        provider_name = "upload-vec"
+        model_name = "upload-vec-4"
+        is_available = True
+        dimension = 4
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            vecs = []
+            for txt in texts:
+                if "resumable upload 308" in txt.lower():
+                    vecs.append([0.98, 0.20, 0.0, 0.0])
+                elif "instagram reels queue" in txt.lower():
+                    vecs.append([0.72, 0.69, 0.0, 0.0])
+                else:
+                    vecs.append([0.65, 0.76, 0.0, 0.0])
+            return vecs
+
+        def embed_query(self, _query: str) -> list[float]:
+            return [1.0, 0.0, 0.0, 0.0]
+
+    forge_service.embedding_provider = _UploadVecProvider()
+    forge_service.retriever.embedding_provider = forge_service.embedding_provider
+
+    learning_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="YouTube resumable upload 308 SSL retries",
+            raw_content="Hardened YouTube resumable upload 308 SSL with build_http.",
+            memory_type=MemoryType.LEARNING.value,
+            occurred_at=now - timedelta(days=5),
+            importance=0.5,
+            confidence=1.0,
+        )
+    ).hydrated.memory.id
+    decision_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Instagram Reels queue isolation decision",
+            raw_content="Separated YouTube upload queue from Instagram runner.",
+            memory_type=MemoryType.DECISION.value,
+            occurred_at=now,
+            importance=0.5,
+            confidence=1.0,
+        )
+    ).hydrated.memory.id
+    commit_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="chore: upload script tweak",
+            raw_content="YouTube resumable upload 308 SSL minor cleanup.",
+            memory_type=MemoryType.COMMIT.value,
+            occurred_at=now,
+            importance=0.45,
+            confidence=0.95,
+        )
+    ).hydrated.memory.id
+
+    hits = forge_service.search("YouTube resumable upload 308 SSL", limit=5)
+    assert hits[0].memory.id == learning_id
+    assert hits[1].memory.id == decision_id
+    assert hits[2].memory.id == commit_id
 
 
 def test_exact_sha_filename_and_vector_similarity_gating(
@@ -503,3 +577,180 @@ def test_exact_sha_filename_and_vector_similarity_gating(
     assert res_ex.exit_code == 0
     assert "exact=1.5" in res_ex.output
     assert "type=1.0" in res_ex.output
+
+
+def test_repair_index_and_idempotent_vector_persistence(
+    forge_service: MemoryService, tmp_path: Path
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+    from sqlmodel import Session, select
+
+    from forge.db.engine import pack_vector
+    from forge.db.models import Memory, MemoryEmbedding
+
+    m1 = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Primary SQLite WAL memory",
+            raw_content="SQLite WAL mode keeps reads unblocked.",
+            project="forge",
+        )
+    ).hydrated.memory.id
+    m2 = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Missing vector backfill target",
+            raw_content="Detached Python worker prevents terminal stalls.",
+            project="forge",
+        )
+    ).hydrated.memory.id
+    draft_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="Pending draft should never stay indexed",
+            raw_content="Draft body.",
+            project="forge",
+        ),
+        status=MemoryStatus.DRAFT.value,
+    ).hydrated.memory.id
+
+    # Re-saving embedding for same memory_id must stay idempotent (1 row, no duplicate)
+    m1_item = forge_service.get_memory(m1)
+    assert m1_item is not None
+    vec = forge_service.embedding_provider.embed_documents(["SQLite WAL mode"])[0]
+    forge_service.db.save_embeddings_batch(
+        [(m1, m1_item.memory.content_hash, vec)],
+        model_name=forge_service.embedding_provider.model_name,
+        embedding_version="v1",
+        chunking_strategy="whole_memory_v1",
+    )
+    with Session(forge_service.db.engine) as sess:
+        m1_embs = sess.exec(select(MemoryEmbedding).where(MemoryEmbedding.memory_id == m1)).all()
+        assert len(m1_embs) == 1
+        # Direct duplicate insert must be blocked by UNIQUE index
+        sess.add(
+            MemoryEmbedding(
+                memory_id=m1,
+                model_name="m",
+                vector_dim=64,
+                text_hash="h",
+                vector_blob=pack_vector(vec),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            sess.flush()
+        sess.rollback()
+
+    # Simulate drift: remove m2 embedding/vec, add orphan embedding/vec on draft + ghost ID
+    with forge_service.db.session() as sess:
+        db_m2 = sess.get(Memory, m2)
+        assert db_m2 is not None
+        db_m2.embedding_id = None
+        sess.add(db_m2)
+        sess.flush()
+        for emb in sess.exec(select(MemoryEmbedding).where(MemoryEmbedding.memory_id == m2)).all():
+            sess.delete(emb)
+
+    forge_service.db.delete_vec_embedding(m2)
+    draft_vec = forge_service.embedding_provider.embed_documents(["Draft body."])[0]
+    forge_service.db.save_embeddings_batch(
+        [(draft_id, "draft_hash", draft_vec)],
+        model_name=forge_service.embedding_provider.model_name,
+        embedding_version="v1",
+        chunking_strategy="whole_memory_v1",
+    )
+    with forge_service.db.raw_connection() as conn:
+        conn.execute(
+            "INSERT INTO memories_vec(memory_id, embedding) VALUES (?, ?);",
+            ("ghost_missing_mem", pack_vector(draft_vec)),
+        )
+        conn.commit()
+
+    dry = forge_service.repair_index(dry_run=True)
+    assert dry.dry_run is True
+    assert dry.orphans_removed == 2
+    assert dry.backfilled == 1
+    assert dry.total_approved == 2
+    assert dry.total_indexed == 1
+
+    repaired = forge_service.repair_index(dry_run=False)
+    assert repaired.dry_run is False
+    assert repaired.orphans_removed == 2
+    assert repaired.backfilled == 1
+    assert repaired.total_approved == 2
+    assert repaired.total_indexed == 2
+    assert forge_service.db.list_vec_memory_ids() == {m1, m2}
+
+    hits = forge_service.search("Detached Python worker", mode="vector", limit=5)
+    assert [h.memory.id for h in hits] == [m2]
+
+    # CLI `forge repair --dry-run` and `forge repair` run cleanly
+    runner = CliRunner()
+    cli_home = tmp_path / ".forge_repair_cli"
+    cli_db = cli_home / "forge.db"
+    assert runner.invoke(app, ["--home", str(cli_home), "--db", str(cli_db), "init"]).exit_code == 0
+    res_rep = runner.invoke(
+        app, ["--home", str(cli_home), "--db", str(cli_db), "repair", "--dry-run"]
+    )
+    assert res_rep.exit_code == 0
+    assert "Forge Index Repair" in res_rep.output
+
+
+def test_search_telemetry_callers_wildcard_suppression_and_activity(
+    forge_service: MemoryService,
+) -> None:
+    from fastapi.testclient import TestClient
+    from sqlmodel import Session, select
+
+    from forge.api.app import create_app
+    from forge.db.models import SearchLog
+
+    m_id = forge_service.add_memory(
+        ParsedMemoryDraft(
+            title="BullMQ worker Redis isolation",
+            raw_content="Keep BullMQ worker Redis connection isolated from API client.",
+            project="tableturn",
+        )
+    ).hydrated.memory.id
+
+    # Empty, wildcard '*', and log_search=False must NOT pollute search_logs
+    forge_service.search("", caller="web")
+    forge_service.search("*", caller="web")
+    forge_service.retriever.search("BullMQ worker", log_search=False, caller="eval")
+
+    forge_service.search("BullMQ worker", caller="cli")
+    client = TestClient(create_app(service=forge_service))
+    assert client.get("/search", params={"q": "BullMQ"}).status_code == 200
+    assert client.get("/search", params={"q": "*"}).status_code == 200
+    assert client.get("/search", params={"q": ""}).status_code == 200
+
+    with Session(forge_service.db.engine) as sess:
+        logs = list(sess.exec(select(SearchLog).order_by(SearchLog.created_at.asc())).all())
+    assert [(lg.query, lg.caller) for lg in logs] == [
+        ("BullMQ worker", "cli"),
+        ("BullMQ", "web"),
+    ]
+    assert all(lg.top_score is not None for lg in logs)
+    assert all(m_id in (lg.returned_memory_ids or "") for lg in logs)
+
+    # Deleting the returned memory must not break get_search_activity or `forge activity`
+    forge_service.delete_memory(m_id, hard=False)
+    web_activity = forge_service.get_search_activity(caller="web", limit=10)
+    assert len(web_activity) == 1
+    assert web_activity[0].caller == "web"
+    assert web_activity[0].returned_memories[0]["title"] == "[deleted]"
+
+    runner = CliRunner()
+    act_res = runner.invoke(
+        app,
+        [
+            "--home",
+            str(forge_service.config.home_dir),
+            "--db",
+            str(forge_service.db.db_path),
+            "activity",
+            "--caller",
+            "cli",
+        ],
+        env={"COLUMNS": "200"},
+    )
+    assert act_res.exit_code == 0
+    assert "BullMQ worker" in act_res.output
+    assert "[deleted]" in act_res.output

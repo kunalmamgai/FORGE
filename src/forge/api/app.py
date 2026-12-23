@@ -313,7 +313,7 @@ def create_app(
             statuses=(MemoryStatus.APPROVED.value,),
             visibilities=vis,
         )
-        hits = svc.search(q, limit=limit, filters=filters, mode=mode)
+        hits = svc.search(q, limit=limit, filters=filters, mode=mode, caller="web")
         return {
             "query": q,
             "count": len(hits),
@@ -345,6 +345,7 @@ def create_app(
                 project=req.project,
                 since=since_dt,
                 until=until_dt,
+                caller="web",
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

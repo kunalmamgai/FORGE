@@ -254,7 +254,7 @@ class MemoryEmbedding(SQLModel, table=True):
     __tablename__ = "memory_embeddings"
 
     id: str = Field(default_factory=new_id, primary_key=True)
-    memory_id: str = Field(foreign_key="memories.id", index=True, ondelete="CASCADE")
+    memory_id: str = Field(foreign_key="memories.id", unique=True, index=True, ondelete="CASCADE")
     model_name: str = Field(index=True)
     vector_dim: int
     embedding_version: str = Field(default="v1")
@@ -281,14 +281,17 @@ class MemoryLink(SQLModel, table=True):
 
 
 class SearchLog(SQLModel, table=True):
-    """Local-only search latency and evidence coverage metrics log."""
+    """Local-only search latency, caller, and result telemetry log."""
 
     __tablename__ = "search_logs"
 
     id: str = Field(default_factory=new_id, primary_key=True)
     query: str
     mode: str = Field(default="hybrid")
+    caller: str = Field(default="unknown", index=True)
     latency_ms: float
     result_count: int
     top_result_has_evidence: bool = Field(default=False)
+    returned_memory_ids: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    top_score: float | None = Field(default=None)
     created_at: datetime = Field(default_factory=utcnow, index=True)

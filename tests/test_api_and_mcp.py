@@ -213,3 +213,11 @@ async def test_mcp_server_tools_and_visibility_enforcement(forge_service: Memory
     failures_payload = _decode(await mcp.call_tool("find_related_failures", {"topic": "JWT"}))
     assert failures_payload["count"] >= 1
     assert failures_payload["failures"][0]["id"] == ids["public"]
+
+    mcp_activity = forge_service.get_search_activity(caller="mcp", limit=10)
+    assert [item.query for item in mcp_activity] == ["JWT", "JWT refresh"]
+    assert all(item.caller == "mcp" for item in mcp_activity)
+    assert all(item.top_score is not None for item in mcp_activity)
+    assert all(
+        any(m["id"] == ids["public"] for m in item.returned_memories) for item in mcp_activity
+    )

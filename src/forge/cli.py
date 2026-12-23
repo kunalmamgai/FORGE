@@ -13,6 +13,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from forge import __version__
 from forge.config import ForgeConfig, load_config, save_config
@@ -326,7 +327,7 @@ def search(
         statuses=(MemoryStatus.APPROVED.value,),
         visibilities=vis,
     )
-    hits = svc.search(query, limit=limit, filters=filters, mode=mode)
+    hits = svc.search(query, limit=limit, filters=filters, mode=mode, caller="cli")
 
     if as_json:
         out = [
@@ -412,6 +413,7 @@ def ask(
             since=since_dt,
             until=until_dt,
             include_private=not no_private,
+            caller="cli",
         )
     except Exception as exc:
         console.print(f"[red]Error:[/red] {exc}")
@@ -724,6 +726,80 @@ def reindex(
     )
 
 
+@app.command()
+def repair(
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview duplicate, orphan, and missing vector repairs without mutating SQLite.",
+    ),
+) -> None:
+    """Deduplicate embeddings, remove orphan vectors, and backfill missing approved vectors."""
+    svc = _state.get_service()
+    res = svc.repair_index(dry_run=dry_run)
+    mode_label = "Dry Run (no changes applied)" if res.dry_run else "Applied"
+    console.print(
+        Panel.fit(
+            f"[bold green]Forge Index Repair ({mode_label})[/bold green]\n"
+            f"Duplicates removed: {res.duplicates_removed}\n"
+            f"Orphans removed:    {res.orphans_removed}\n"
+            f"Vectors backfilled: {res.backfilled}\n"
+            f"Approved memories:  {res.total_approved}\n"
+            f"Indexed vectors:    {res.total_indexed}",
+            title="Forge Repair",
+        )
+    )
+
+
+@app.command()
+def activity(
+    caller: str | None = typer.Option(
+        None,
+        "--caller",
+        help="Filter search activity by caller (mcp|web|cli|eval|unknown).",
+    ),
+    limit: int = typer.Option(20, "--limit", "-k", min=1, max=100),
+) -> None:
+    """Display recent search queries, callers, latency, and returned memories."""
+    svc = _state.get_service()
+    items = svc.get_search_activity(caller=caller, limit=limit)
+    if not items:
+        console.print("[yellow]No logged search activity found.[/yellow]")
+        return
+
+    table = Table(title="Forge Search Activity")
+    table.add_column("Time (UTC)", style="dim", no_wrap=True)
+    table.add_column("Caller", style="magenta", no_wrap=True)
+    table.add_column("Query", style="cyan", overflow="fold")
+    table.add_column("Hits", justify="right")
+    table.add_column("Top Score", justify="right")
+    table.add_column("Latency (ms)", justify="right")
+    table.add_column("Returned Memories", overflow="fold")
+
+    for item in items:
+        top_score_str = f"{item.top_score:.3f}" if item.top_score is not None else "-"
+        if item.returned_memories:
+            mem_lines = [
+                f"{m['id']}: {m['title']}" if m.get("title") else str(m["id"])
+                for m in item.returned_memories[:5]
+            ]
+            if len(item.returned_memories) > 5:
+                mem_lines.append(f"(+{len(item.returned_memories) - 5} more)")
+            mem_cell = "\n".join(mem_lines)
+        else:
+            mem_cell = "-"
+        table.add_row(
+            item.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            item.caller,
+            Text(item.query),
+            str(item.result_count),
+            top_score_str,
+            f"{item.latency_ms:.1f}",
+            Text(mem_cell),
+        )
+    console.print(table)
+
+
 @app.command(name="export")
 def export_cmd(
     fmt: str = typer.Option("markdown", "--format", "-f", help="markdown|json"),
@@ -903,6 +979,7 @@ def hook_uninstall(
 def hook_run(
     repo_path: Path = typer.Argument(Path("."), help="Path to git repository."),
     project: str | None = typer.Option(None, "--project", "-p", help="Override project name."),
+    limit: int = typer.Option(5, "--limit", min=1, help="Max recent commits to scan."),
     detach: bool = typer.Option(
         False,
         "--detach",
@@ -916,6 +993,7 @@ def hook_run(
             project=project,
             home_dir=_state.home_dir,
             db_path=_state.db_path,
+            limit=limit,
         )
         return
     run_hook_ingest(
@@ -923,6 +1001,7 @@ def hook_run(
         project=project,
         home_dir=_state.home_dir,
         db_path=_state.db_path,
+        limit=limit,
     )
 
 

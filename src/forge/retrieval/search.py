@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -240,6 +241,7 @@ class HybridRetriever:
         filters: SearchFilters | None = None,
         mode: str = "hybrid",
         log_search: bool = True,
+        caller: str = "unknown",
     ) -> list[SearchHit]:
         """Run hybrid search and return hydrated, ranked hits."""
         t0 = time.perf_counter()
@@ -248,7 +250,8 @@ class HybridRetriever:
 
         eligible_memories = self._load_filtered_memories(active_filters)
         if not eligible_memories:
-            self._record_log(query_stripped, mode, t0, [])
+            if log_search:
+                self._record_log(query_stripped, mode, t0, [], caller=caller)
             return []
 
         eligible_map = {m.id: m for m in eligible_memories}
@@ -264,7 +267,8 @@ class HybridRetriever:
                 [(m, 1.0, ScoreBreakdown(final_score=1.0)) for m in ordered],
                 require_evidence=active_filters.require_evidence,
             )
-            self._record_log(query_stripped, mode, t0, hits)
+            if log_search:
+                self._record_log(query_stripped, mode, t0, hits, caller=caller)
             return hits
 
         fts_ranks: dict[str, int] = {}
@@ -294,7 +298,8 @@ class HybridRetriever:
                 [(m, 0.25, ScoreBreakdown(final_score=0.25)) for m in fallback_matches[:limit]],
                 require_evidence=active_filters.require_evidence,
             )
-            self._record_log(query_stripped, mode, t0, hits)
+            if log_search:
+                self._record_log(query_stripped, mode, t0, hits, caller=caller)
             return hits
 
         now = datetime.now(UTC)
@@ -390,7 +395,7 @@ class HybridRetriever:
         )[:limit]
 
         if log_search:
-            self._record_log(query_stripped, mode, t0, hits)
+            self._record_log(query_stripped, mode, t0, hits, caller=caller)
         return hits
 
     def _load_filtered_memories(self, filters: SearchFilters) -> list[Memory]:
@@ -729,16 +734,33 @@ class HybridRetriever:
             )
         return hits
 
-    def _record_log(self, query: str, mode: str, start_time: float, hits: list[SearchHit]) -> None:
+    def _record_log(
+        self,
+        query: str,
+        mode: str,
+        start_time: float,
+        hits: list[SearchHit],
+        *,
+        caller: str = "unknown",
+    ) -> None:
+        cleaned_query = (query or "").strip()
+        if not cleaned_query or cleaned_query == "*":
+            return
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         has_ev = bool(hits and hits[0].artifacts)
+        norm_caller = (caller or "unknown").strip().lower() or "unknown"
+        returned_ids = json.dumps([h.memory.id for h in hits[:10]])
+        top_score = round(float(hits[0].score), 4) if hits else None
         with self.db.session() as sess:
             sess.add(
                 SearchLog(
-                    query=query or "*",
+                    query=cleaned_query,
                     mode=mode,
+                    caller=norm_caller,
                     latency_ms=round(elapsed_ms, 3),
                     result_count=len(hits),
                     top_result_has_evidence=has_ev,
+                    returned_memory_ids=returned_ids,
+                    top_score=top_score,
                 )
             )

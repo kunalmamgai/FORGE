@@ -171,6 +171,34 @@ class BackupSummary:
     size_bytes: int
 
 
+@dataclass
+class RepairIndexSummary:
+    """Structured result from `MemoryService.repair_index()`."""
+
+    duplicates_removed: int
+    orphans_removed: int
+    backfilled: int
+    total_approved: int
+    total_indexed: int
+    dry_run: bool = False
+
+
+@dataclass
+class SearchActivityItem:
+    """Hydrated search log entry with resolved returned memory summaries."""
+
+    id: str
+    query: str
+    mode: str
+    caller: str
+    latency_ms: float
+    result_count: int
+    top_score: float | None
+    top_result_has_evidence: bool
+    created_at: datetime
+    returned_memories: list[dict[str, str | None]] = field(default_factory=list)
+
+
 class MemoryService:
     """Facade owning all Forge database, retrieval, ingestion, and AI operations."""
 
@@ -523,13 +551,22 @@ class MemoryService:
             if mem is None or (not hard and mem.deleted_at is not None):
                 raise KeyError(f"Memory '{memory_id}' not found.")
             if hard:
+                mem.embedding_id = None
+                sess.add(mem)
+                sess.flush()
                 sess.delete(mem)
             else:
                 now = datetime.now(UTC)
                 mem.deleted_at = now
                 mem.status = MemoryStatus.ARCHIVED.value
+                mem.embedding_id = None
                 mem.updated_at = now
                 sess.add(mem)
+                sess.flush()
+                for emb in sess.exec(
+                    select(MemoryEmbedding).where(MemoryEmbedding.memory_id == memory_id)
+                ).all():
+                    sess.delete(emb)
 
         self.db.delete_memory_fts(memory_id)
         self.db.delete_vec_embedding(memory_id)
@@ -794,8 +831,14 @@ class MemoryService:
             if mem is None or mem.deleted_at is not None:
                 raise KeyError(f"Memory '{memory_id}' not found.")
             mem.status = MemoryStatus.ARCHIVED.value
+            mem.embedding_id = None
             mem.updated_at = datetime.now(UTC)
             sess.add(mem)
+            sess.flush()
+            for emb in sess.exec(
+                select(MemoryEmbedding).where(MemoryEmbedding.memory_id == memory_id)
+            ).all():
+                sess.delete(emb)
             links = sess.exec(
                 select(MemoryEntity).where(
                     MemoryEntity.memory_id == memory_id,
@@ -845,9 +888,10 @@ class MemoryService:
         limit: int = 10,
         filters: SearchFilters | None = None,
         mode: str = "hybrid",
+        caller: str = "unknown",
     ) -> list[SearchHit]:
         """Run hybrid retrieval."""
-        return self.retriever.search(query, limit=limit, filters=filters, mode=mode)
+        return self.retriever.search(query, limit=limit, filters=filters, mode=mode, caller=caller)
 
     def get_project_timeline(
         self,
@@ -1020,6 +1064,7 @@ class MemoryService:
             Visibility.SHAREABLE.value,
             Visibility.PRIVATE.value,
         ),
+        caller: str = "unknown",
     ) -> list[SearchHit]:
         """Retrieve past bugs, failed approaches, and lessons relevant to a topic."""
         candidates = self.retriever.search(
@@ -1027,6 +1072,7 @@ class MemoryService:
             limit=max(limit * 3, 20),
             filters=SearchFilters(visibilities=visibilities),
             mode="hybrid",
+            caller=caller,
         )
         failures = [
             hit
@@ -1047,6 +1093,7 @@ class MemoryService:
         since: datetime | None = None,
         until: datetime | None = None,
         include_private: bool = True,
+        caller: str = "unknown",
     ) -> AskResponse:
         """Answer a question grounded strictly in retrieved memories and cited artifacts."""
         if self.llm_provider.is_cloud:
@@ -1070,6 +1117,7 @@ class MemoryService:
                 visibilities=allowed_vis,
             ),
             mode="hybrid",
+            caller=caller,
         )
 
         citations: list[dict] = []
@@ -1503,3 +1551,254 @@ class MemoryService:
             exported_markdown_count=md_count,
             size_bytes=sqlite_path.stat().st_size,
         )
+
+    def repair_index(self, *, dry_run: bool = False) -> RepairIndexSummary:
+        """Deduplicate embeddings, purge orphan/non-approved vectors, and backfill missing ones."""
+        with Session(self.db.engine) as sess:
+            all_memories = list(sess.exec(select(Memory)).all())
+            all_embs = list(sess.exec(select(MemoryEmbedding)).all())
+
+        vec_ids = self.db.list_vec_memory_ids()
+        approved_map = {
+            m.id: m
+            for m in all_memories
+            if m.status == MemoryStatus.APPROVED.value and m.deleted_at is None
+        }
+        mem_by_id = {m.id: m for m in all_memories}
+
+        embs_by_mid: dict[str, list[MemoryEmbedding]] = {}
+        for emb in all_embs:
+            embs_by_mid.setdefault(emb.memory_id, []).append(emb)
+
+        duplicate_emb_ids: list[str] = []
+        orphan_emb_ids: list[str] = []
+        orphan_emb_mids: set[str] = set()
+        kept_valid_by_mid: dict[str, MemoryEmbedding] = {}
+
+        for mid, rows in embs_by_mid.items():
+            ordered = sorted(rows, key=lambda r: (r.created_at, r.id), reverse=True)
+            if mid not in approved_map:
+                orphan_emb_mids.add(mid)
+                orphan_emb_ids.extend(r.id for r in ordered)
+                continue
+
+            mem = approved_map[mid]
+            kept = next((r for r in ordered if r.id == mem.embedding_id), ordered[0])
+            kept_valid_by_mid[mid] = kept
+            for r in ordered:
+                if r.id != kept.id:
+                    duplicate_emb_ids.append(r.id)
+
+        orphan_vec_mids = {vid for vid in vec_ids if vid not in kept_valid_by_mid}
+        orphans_removed = len(orphan_emb_mids | orphan_vec_mids)
+        duplicates_removed = len(duplicate_emb_ids)
+
+        provider_ok = self.embedding_provider.is_available
+        active_model = self.embedding_provider.model_name if provider_ok else None
+        active_dim = self.embedding_provider.dimension if provider_ok else None
+        emb_ver = self.config.embedding.version
+        chunk_strat = self.config.embedding.chunking_strategy
+
+        need_embed: list[Memory] = []
+        vec_only_sync: list[tuple[str, list[float]]] = []
+        pointer_repairs: dict[str, str | None] = {}
+
+        for mid, mem in mem_by_id.items():
+            if mid not in approved_map and mem.embedding_id is not None:
+                pointer_repairs[mid] = None
+
+        for mid, mem in approved_map.items():
+            kept = kept_valid_by_mid.get(mid)
+            if kept is None:
+                if mem.embedding_id is not None:
+                    pointer_repairs[mid] = None
+                if provider_ok:
+                    need_embed.append(mem)
+                continue
+
+            stale_for_model = bool(
+                provider_ok
+                and (
+                    kept.model_name != active_model
+                    or (active_dim and kept.vector_dim != active_dim)
+                    or kept.text_hash != mem.content_hash
+                )
+            )
+            if stale_for_model:
+                need_embed.append(mem)
+                continue
+
+            if mem.embedding_id != kept.id:
+                pointer_repairs[mid] = kept.id
+            if self.db.vec_enabled and mid not in vec_ids:
+                vec_only_sync.append((mid, unpack_vector(kept.vector_blob)))
+
+        def _is_currently_indexed(mid: str) -> bool:
+            if mid not in kept_valid_by_mid:
+                return False
+            return (mid in vec_ids) if self.db.vec_enabled else True
+
+        current_indexed = sum(1 for mid in approved_map if _is_currently_indexed(mid))
+        planned_backfill = len({m.id for m in need_embed} | {mid for mid, _ in vec_only_sync})
+
+        if dry_run:
+            return RepairIndexSummary(
+                duplicates_removed=duplicates_removed,
+                orphans_removed=orphans_removed,
+                backfilled=planned_backfill,
+                total_approved=len(approved_map),
+                total_indexed=current_indexed,
+                dry_run=True,
+            )
+
+        # Phase 1 (ORM): clear/update Memory.embedding_id before deleting MemoryEmbedding rows.
+        if pointer_repairs or duplicate_emb_ids or orphan_emb_ids:
+            with self.db.session() as sess:
+                for mid, target_emb_id in pointer_repairs.items():
+                    db_mem = sess.get(Memory, mid)
+                    if db_mem is not None and db_mem.embedding_id != target_emb_id:
+                        db_mem.embedding_id = target_emb_id
+                        sess.add(db_mem)
+                for mid, kept in kept_valid_by_mid.items():
+                    db_mem = sess.get(Memory, mid)
+                    if db_mem is not None and db_mem.embedding_id != kept.id:
+                        db_mem.embedding_id = kept.id
+                        sess.add(db_mem)
+                sess.flush()
+
+                for eid in [*duplicate_emb_ids, *orphan_emb_ids]:
+                    emb_obj = sess.get(MemoryEmbedding, eid)
+                    if emb_obj is not None:
+                        sess.delete(emb_obj)
+
+        # Phase 2 (raw connection after ORM commit): prune orphans and sync vec0.
+        if orphan_vec_mids:
+            self.db.delete_vec_embeddings_batch(list(orphan_vec_mids))
+        if vec_only_sync:
+            self.db.upsert_vec_embeddings_batch(vec_only_sync)
+
+        # Phase 3: embed missing/stale approved memories and sync FTS5.
+        actual_backfilled = len(vec_only_sync)
+        if need_embed and provider_ok:
+            try:
+                texts = [m.normalized_text for m in need_embed]
+                vectors = self.embedding_provider.embed_documents(texts)
+                if vectors and len(vectors) == len(need_embed):
+                    batch = [
+                        (m.id, m.content_hash, vec)
+                        for m, vec in zip(need_embed, vectors, strict=True)
+                    ]
+                    self.db.save_embeddings_batch(
+                        batch,
+                        model_name=self.embedding_provider.model_name,
+                        embedding_version=emb_ver,
+                        chunking_strategy=chunk_strat,
+                    )
+                    for m in need_embed:
+                        self.db.sync_memory_fts(m.id)
+                    actual_backfilled = len(
+                        {m.id for m in need_embed} | {mid for mid, _ in vec_only_sync}
+                    )
+            except Exception:
+                if not self.config.embedding.fallback_to_fts_on_error:
+                    raise
+
+        with Session(self.db.engine) as sess:
+            final_emb_mids = set(
+                sess.exec(
+                    select(MemoryEmbedding.memory_id).where(
+                        MemoryEmbedding.memory_id.in_(list(approved_map.keys()))
+                    )
+                ).all()
+                if approved_map
+                else []
+            )
+        final_vec_ids = self.db.list_vec_memory_ids()
+        if self.db.vec_enabled:
+            total_indexed = len(final_emb_mids & final_vec_ids)
+        else:
+            total_indexed = len(final_emb_mids)
+
+        return RepairIndexSummary(
+            duplicates_removed=duplicates_removed,
+            orphans_removed=orphans_removed,
+            backfilled=actual_backfilled,
+            total_approved=len(approved_map),
+            total_indexed=total_indexed,
+            dry_run=False,
+        )
+
+    def get_search_activity(
+        self,
+        *,
+        caller: str | None = None,
+        limit: int = 20,
+    ) -> list[SearchActivityItem]:
+        """Return recent logged searches with resolved metadata for returned memory IDs."""
+        clamped_limit = max(1, min(limit, 200))
+        norm_caller = caller.strip().lower() if caller and caller.strip() else None
+        with Session(self.db.engine) as sess:
+            stmt = select(SearchLog).order_by(SearchLog.created_at.desc())
+            if norm_caller:
+                stmt = stmt.where(SearchLog.caller == norm_caller)
+            logs = list(sess.exec(stmt.limit(clamped_limit)).all())
+
+            parsed_ids_by_log: dict[str, list[str]] = {}
+            all_mem_ids: set[str] = set()
+            for log in logs:
+                ids: list[str] = []
+                if log.returned_memory_ids:
+                    try:
+                        loaded = json.loads(log.returned_memory_ids)
+                        if isinstance(loaded, list):
+                            ids = [str(x) for x in loaded if x]
+                    except json.JSONDecodeError:
+                        ids = []
+                parsed_ids_by_log[log.id] = ids
+                all_mem_ids.update(ids)
+
+            mem_map: dict[str, Memory] = {}
+            if all_mem_ids:
+                mem_rows = sess.exec(
+                    select(Memory).where(Memory.id.in_(list(all_mem_ids)))
+                ).all()
+                mem_map = {m.id: m for m in mem_rows}
+
+        items: list[SearchActivityItem] = []
+        for log in logs:
+            resolved: list[dict[str, str | None]] = []
+            for mid in parsed_ids_by_log.get(log.id, []):
+                mem = mem_map.get(mid)
+                if mem is None or mem.deleted_at is not None:
+                    resolved.append(
+                        {
+                            "id": mid,
+                            "title": "[deleted]",
+                            "type": None,
+                            "project": None,
+                        }
+                    )
+                else:
+                    resolved.append(
+                        {
+                            "id": mem.id,
+                            "title": mem.title,
+                            "type": mem.type,
+                            "project": mem.project,
+                        }
+                    )
+            items.append(
+                SearchActivityItem(
+                    id=log.id,
+                    query=log.query,
+                    mode=log.mode,
+                    caller=(log.caller or "unknown"),
+                    latency_ms=log.latency_ms,
+                    result_count=log.result_count,
+                    top_score=log.top_score,
+                    top_result_has_evidence=log.top_result_has_evidence,
+                    created_at=log.created_at,
+                    returned_memories=resolved,
+                )
+            )
+        return items
