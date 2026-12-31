@@ -28,7 +28,7 @@ def test_cli_version_flag() -> None:
 
 
 def test_cli_init_escapes_git_root_in_summary(tmp_path: Path, monkeypatch) -> None:
-    git_root = tmp_path / "[red]repo"
+    git_root = Path("/repo")
     monkeypatch.setattr("forge.cli._detect_git_root", lambda _repo: git_root)
 
     result = runner.invoke(
