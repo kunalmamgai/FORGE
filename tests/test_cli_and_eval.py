@@ -27,6 +27,27 @@ def test_cli_version_flag() -> None:
     assert res_short.output.strip() == f"forge-vault {__version__}"
 
 
+def test_cli_init_escapes_git_root_in_summary(tmp_path: Path, monkeypatch) -> None:
+    git_root = tmp_path / "[red]repo"
+    monkeypatch.setattr("forge.cli._detect_git_root", lambda _repo: git_root)
+
+    result = runner.invoke(
+        app,
+        [
+            "--home",
+            str(tmp_path / ".forge"),
+            "init",
+            "--skip-mcp",
+            "--skip-hook",
+            "--import-commits",
+            "0",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert f"Git Hook:       skipped (--skip-hook) [{git_root}]" in result.output
+
+
 def test_cli_daily_workflow(tmp_path: Path) -> None:
     home_dir = tmp_path / ".forge_cli"
     db_path = home_dir / "forge.db"
