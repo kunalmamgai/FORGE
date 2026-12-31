@@ -135,6 +135,13 @@ class EntityMergeRequest(BaseModel):
     kind: str = "technology"
 
 
+class BulkDraftReviewRequest(BaseModel):
+    """Payload for `POST /api/drafts/bulk`."""
+
+    memory_ids: list[str]
+    action: str
+
+
 def _is_allowed_loopback_origin(header_value: str) -> bool:
     cleaned = header_value.strip()
     if not cleaned or cleaned.lower() == "null":
@@ -201,9 +208,13 @@ def _serialize_hydrated(
     item: HydratedMemory,
     *,
     superseded_by_override: list[str] | None = None,
+    stale_warnings_override: list[str] | None = None,
 ) -> dict[str, Any]:
     mem = item.memory
     sup_by = superseded_by_override if superseded_by_override is not None else item.superseded_by
+    stale_list = (
+        stale_warnings_override if stale_warnings_override is not None else item.stale_warnings
+    )
     return {
         "id": mem.id,
         "type": mem.type,
@@ -223,9 +234,12 @@ def _serialize_hydrated(
         "source_uri": mem.source_uri,
         "status": mem.status,
         "visibility": mem.visibility,
+        "auto_imported_commit": mem.type == MemoryType.COMMIT.value,
         "tags": mem.tags,
         "citations": item.citation_strings(),
         "superseded_by": sup_by,
+        "stale_warnings": stale_list,
+        "potential_duplicates": item.potential_duplicates,
         "links": [
             {
                 "source_id": lk.source_id,
@@ -549,6 +563,7 @@ def create_app(
                             entities=hit.entities,
                         ),
                         superseded_by_override=hit.superseded_by,
+                        stale_warnings_override=hit.stale_warnings,
                     ),
                 }
                 for hit in hits
@@ -638,6 +653,27 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"status": "archived", "id": memory_id}
+
+    @app.post("/api/drafts/bulk")
+    def bulk_drafts(req: BulkDraftReviewRequest) -> dict[str, Any]:
+        try:
+            res = svc.bulk_review_drafts(req.memory_ids, action=req.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return asdict(res)
+
+    @app.post("/api/memories/{memory_id}/ack-stale")
+    def ack_stale_memory(memory_id: str) -> dict[str, str]:
+        try:
+            stamp = svc.acknowledge_stale_memory(memory_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"id": memory_id, "acknowledged_at": stamp, "status": "fresh"}
+
+    @app.get("/api/health/stale")
+    def api_health_stale() -> dict[str, Any]:
+        items = svc.get_stale_memories()
+        return {"count": len(items), "stale_memories": items}
 
     @app.get("/api/activity")
     def api_activity(
@@ -765,12 +801,22 @@ def create_app(
 
     @app.get("/api/hooks/status")
     def api_hooks_status(paths: list[str] | None = Query(default=None)) -> dict[str, Any]:
+        reg_entries = svc.repo_registry.list_repos()
+        registered_paths = [e.path for e in reg_entries]
         raw_paths: list[str] = []
+        seen_low: set[str] = set()
+
+        def _append_path(raw_val: str) -> None:
+            cleaned = raw_val.strip()
+            if cleaned and cleaned.lower() not in seen_low:
+                seen_low.add(cleaned.lower())
+                raw_paths.append(cleaned)
+
+        for rp in registered_paths:
+            _append_path(rp)
         for entry in paths or []:
             for part in entry.split(","):
-                cleaned = part.strip()
-                if cleaned and cleaned not in raw_paths:
-                    raw_paths.append(cleaned)
+                _append_path(part)
 
         repos: list[dict[str, Any]] = []
         for raw_p in raw_paths:
@@ -794,6 +840,7 @@ def create_app(
         return {
             "count": len(repos),
             "repos": repos,
+            "registered_paths": registered_paths,
             "hook_log_path": str(hook_log_path),
             "hook_log_exists": hook_log_exists,
             "hook_log_tail": hook_log_tail,
@@ -810,15 +857,17 @@ def create_app(
                 status_code=400,
                 detail=f"repo_path must be an existing directory containing .git: {resolved}",
             )
+        proj_override = req.project.strip() or None if req.project else None
         try:
             res = install_git_hook(
                 resolved,
-                project=req.project.strip() or None if req.project else None,
+                project=proj_override,
                 home_dir=svc.config.resolved_home(),
                 db_path=svc.db.db_path,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        svc.repo_registry.register_repo(res.repo_root, name=proj_override)
         inspected = inspect_git_hook(res.repo_root)
         return {
             "installed": res.installed,

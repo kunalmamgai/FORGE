@@ -19,12 +19,12 @@ runner = CliRunner()
 def test_cli_version_flag() -> None:
     res_long = runner.invoke(app, ["--version"])
     assert res_long.exit_code == 0
-    assert res_long.output.strip() == f"forge {__version__}"
-    assert "0.3.0" in res_long.output
+    assert res_long.output.strip() == f"forge-vault {__version__}"
+    assert "0.4.0" in res_long.output
 
     res_short = runner.invoke(app, ["-V"])
     assert res_short.exit_code == 0
-    assert res_short.output.strip() == f"forge {__version__}"
+    assert res_short.output.strip() == f"forge-vault {__version__}"
 
 
 def test_cli_daily_workflow(tmp_path: Path) -> None:
@@ -33,7 +33,10 @@ def test_cli_daily_workflow(tmp_path: Path) -> None:
     base_args = ["--home", str(home_dir), "--db", str(db_path)]
 
     # Switch config to 'none' embedding in test CLI so no model download happens in unit tests
-    res_init = runner.invoke(app, [*base_args, "init"])
+    res_init = runner.invoke(
+        app,
+        [*base_args, "init", "--skip-mcp", "--skip-hook", "--import-commits", "0"],
+    )
     assert res_init.exit_code == 0, res_init.output
     cfg_file = home_dir / "config.toml"
     cfg_text = cfg_file.read_text(encoding="utf-8").replace(
@@ -136,8 +139,24 @@ def test_eval_harness_computes_hit_at_5_and_mrr(
     assert report.evidence_rate == 1.0
 
 
-def test_autostart_dry_run_and_temp_startup_dir(tmp_path: Path) -> None:
-    from forge.services.autostart import autostart_status, install_autostart, uninstall_autostart
+def test_autostart_dry_run_and_temp_startup_dir(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    from forge.services.autostart import (
+        autostart_status,
+        install_autostart,
+        resolve_global_forge_executable,
+        uninstall_autostart,
+    )
+
+    fake_vault_bin = tmp_path / "forge-vault"
+    fake_vault_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: str(fake_vault_bin) if name == "forge-vault" else None,
+    )
+    assert resolve_global_forge_executable() == [str(fake_vault_bin.resolve())]
 
     startup_dir = tmp_path / "Startup"
     spaced_exe = str(tmp_path / "Program Files" / "Forge Tools" / "forge.exe")

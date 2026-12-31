@@ -261,6 +261,34 @@
       flex-wrap: wrap;
       gap: 10px;
     }
+    .callout-amber {
+      margin-top: 10px;
+      padding: 9px 12px;
+      background: var(--amber-dim);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      border-radius: 8px;
+      font-size: 0.82rem;
+      color: #FDE68A;
+    }
+    .callout-amber strong { color: var(--amber); }
+    .bulk-bar {
+      position: sticky;
+      top: 8px;
+      z-index: 40;
+      background: var(--surface-2);
+      border: 1px solid var(--amber);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .bulk-bar.show { display: flex; }
+    .draft-check { width: auto; accent-color: var(--amber); cursor: pointer; }
     .answer-box {
       background: var(--surface-2);
       border: 1px solid var(--cyan);
@@ -388,7 +416,19 @@
     <section id="tab-memories" class="panel active">
       <div class="section-header" style="margin-top:0;">
         <h3>Pending Drafts Queue <span class="badge amber" id="draft-queue-badge">0</span></h3>
-        <button id="btn-refresh-drafts">Refresh Queue</button>
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <label style="font-size:0.82rem; color:var(--muted); display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+            <input type="checkbox" id="draft-select-all" class="draft-check" /> Select All
+          </label>
+          <button id="btn-refresh-drafts">Refresh Queue</button>
+        </div>
+      </div>
+      <div class="bulk-bar" id="bulk-bar">
+        <span id="bulk-count" style="font-size:0.85rem; font-weight:600; color:var(--amber);">0 drafts selected</span>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="success" id="btn-bulk-approve">Bulk Approve (0)</button>
+          <button class="danger" id="btn-bulk-reject">Bulk Reject (0)</button>
+        </div>
       </div>
       <div id="drafts-list"></div>
 
@@ -480,6 +520,7 @@
         </div>
       </div>
       <div class="metrics-grid" id="health-cards"></div>
+      <div id="stale-summary-box"></div>
       <div id="ops-result-box"></div>
 
       <div class="card">
@@ -586,6 +627,8 @@
     let activeCallerFilter = "";
     let knownProjects = [];
     let recentMemoryOptions = [];
+    let currentDraftIds = [];
+    const selectedDraftIds = new Set();
     let toastTimer = null;
 
     function el(tag, attrs = {}, text = null) {
@@ -676,16 +719,50 @@
       }
     }
 
+    function updateBulkBar() {
+      for (const id of Array.from(selectedDraftIds)) {
+        if (!currentDraftIds.includes(id)) selectedDraftIds.delete(id);
+      }
+      const n = selectedDraftIds.size;
+      const bar = document.getElementById("bulk-bar");
+      bar.classList.toggle("show", n > 0);
+      document.getElementById("bulk-count").textContent = `${n} draft${n === 1 ? "" : "s"} selected`;
+      document.getElementById("btn-bulk-approve").textContent = `Bulk Approve (${n})`;
+      document.getElementById("btn-bulk-reject").textContent = `Bulk Reject (${n})`;
+      const allBox = document.getElementById("draft-select-all");
+      allBox.checked = currentDraftIds.length > 0 && n === currentDraftIds.length;
+      allBox.indeterminate = n > 0 && n < currentDraftIds.length;
+    }
+
     function renderMemoryCard(mem, opts = {}) {
       const card = el("div", { class: "card" + (opts.highlight ? " highlight" : "") });
       const head = el("div", { class: "card-head" });
-      head.appendChild(el("h4", { class: "card-title" }, mem.title));
+      const titleWrap = el("div", { style: "display:flex; align-items:center; gap:9px; flex-wrap:wrap;" });
+      if (opts.isDraft) {
+        const cb = el("input", { type: "checkbox", class: "draft-check" });
+        cb.checked = selectedDraftIds.has(mem.id);
+        cb.onchange = () => {
+          if (cb.checked) selectedDraftIds.add(mem.id);
+          else selectedDraftIds.delete(mem.id);
+          updateBulkBar();
+        };
+        titleWrap.appendChild(cb);
+      }
+      titleWrap.appendChild(el("h4", { class: "card-title" }, mem.title));
+      head.appendChild(titleWrap);
 
       const badges = el("div", { style: "display:flex; gap:6px; flex-wrap:wrap;" });
       badges.appendChild(el("span", { class: "badge cyan" }, mem.id));
       badges.appendChild(el("span", { class: "badge" }, mem.type));
+      if (mem.type === "commit" || mem.auto_imported_commit) {
+        badges.appendChild(el("span", { class: "badge" }, "Auto-imported commit · low weight 0.60x"));
+      }
       if (!mem.project) {
         badges.appendChild(el("span", { class: "badge amber" }, "project missing"));
+      }
+      if (mem.stale_warnings && mem.stale_warnings.length) {
+        const stBadge = el("span", { class: "badge amber", title: mem.stale_warnings.join(" | ") }, "Stale");
+        badges.appendChild(stBadge);
       }
       if (mem.visibility !== "shareable") {
         badges.appendChild(el("span", { class: "badge amber" }, mem.visibility));
@@ -698,6 +775,26 @@
       }
       head.appendChild(badges);
       card.appendChild(head);
+
+      if (mem.potential_duplicates && mem.potential_duplicates.length) {
+        const dupBox = el("div", { class: "callout-amber" });
+        const topDup = mem.potential_duplicates[0];
+        const strong = el("strong", {}, "Possible Duplicate: ");
+        dupBox.appendChild(strong);
+        dupBox.appendChild(
+          document.createTextNode(
+            `${topDup.id} "${topDup.title}" [${topDup.status}] — ${topDup.reason}`
+          )
+        );
+        card.appendChild(dupBox);
+      }
+
+      if (mem.stale_warnings && mem.stale_warnings.length) {
+        const staleBox = el("div", { class: "callout-amber" });
+        staleBox.appendChild(el("strong", {}, "Stale Linked Files: "));
+        staleBox.appendChild(document.createTextNode(mem.stale_warnings.join(" · ")));
+        card.appendChild(staleBox);
+      }
 
       const meta = el("div", { class: "meta-row" });
       meta.appendChild(el("span", {}, `Project: ${mem.project || "(unassigned)"}`));
@@ -797,6 +894,16 @@
         linkDrawer.style.display = linkDrawer.style.display === "none" ? "flex" : "none";
       };
       actions.appendChild(btnSupersede);
+
+      if (mem.stale_warnings && mem.stale_warnings.length && !opts.isDraft) {
+        const btnValid = el("button", { class: "success" }, "Still Valid");
+        btnValid.onclick = async () => {
+          await apiJson(`/api/memories/${mem.id}/ack-stale`, "POST", {});
+          showToast(`Marked ${mem.id} as still valid`);
+          await refreshCore();
+        };
+        actions.appendChild(btnValid);
+      }
 
       if (!mem.project) {
         const projInput = el("input", {
@@ -917,15 +1024,19 @@
     async function loadDrafts() {
       const data = await apiJson("/drafts");
       document.getElementById("draft-queue-badge").textContent = String(data.count);
+      currentDraftIds = data.drafts.map((d) => d.id);
       const box = document.getElementById("drafts-list");
       box.replaceChildren();
       if (!data.drafts.length) {
+        selectedDraftIds.clear();
+        updateBulkBar();
         box.appendChild(el("div", { class: "empty" }, "Drafts queue is empty — zero unreviewed items."));
         return;
       }
       for (const d of data.drafts) {
         box.appendChild(renderMemoryCard(d, { isDraft: true }));
       }
+      updateBulkBar();
     }
 
     async function runSearch() {
@@ -1054,10 +1165,14 @@
     }
 
     async function loadHealth() {
-      const h = await apiJson("/api/health/vault");
+      const [h, stale] = await Promise.all([
+        apiJson("/api/health/vault"),
+        apiJson("/api/health/stale").catch(() => ({ count: 0, stale_memories: [] })),
+      ]);
       const grid = document.getElementById("health-cards");
       grid.replaceChildren();
       const driftOk = h.vector_drift === 0;
+      const staleOk = stale.count === 0;
       const cards = [
         [
           "Approved / Indexed",
@@ -1083,6 +1198,12 @@
           h.last_backup_file ? `${h.last_backup_file} (${fmtBytes(h.last_backup_bytes)})` : h.backup_dir,
           h.last_backup_at ? "emerald" : "amber",
         ],
+        [
+          "Stale Memories",
+          `${stale.count}`,
+          staleOk ? "All linked files fresh" : `${stale.count} memory files changed/deleted`,
+          staleOk ? "emerald" : "amber",
+        ],
       ];
       for (const [label, val, sub, pillTone] of cards) {
         const mc = el("div", { class: "metric-card" });
@@ -1093,6 +1214,23 @@
         else subEl.textContent = sub;
         mc.appendChild(subEl);
         grid.appendChild(mc);
+      }
+
+      const staleBox = document.getElementById("stale-summary-box");
+      staleBox.replaceChildren();
+      if (stale.stale_memories && stale.stale_memories.length) {
+        const card = el("div", { class: "card" });
+        const hdr = el("div", { class: "section-header", style: "margin-top:0;" });
+        hdr.appendChild(el("h3", {}, `Stale Linked Memories (${stale.count})`));
+        card.appendChild(hdr);
+        const list = el("div", { class: "actions", style: "margin-top:6px;" });
+        for (const item of stale.stale_memories) {
+          const btn = el("button", { class: "mem-pill" }, `${item.id} · ${item.title} [${item.status}]`);
+          btn.onclick = () => jumpToMemory(item.id);
+          list.appendChild(btn);
+        }
+        card.appendChild(list);
+        staleBox.appendChild(card);
       }
     }
 
@@ -1163,6 +1301,9 @@
       const params = new URLSearchParams();
       for (const p of saved) params.append("paths", p);
       const data = await apiJson(`/api/hooks/status?${params.toString()}`);
+      if (data.registered_paths && data.registered_paths.length) {
+        saveRepoPaths([...saved, ...data.registered_paths]);
+      }
 
       const logBox = document.getElementById("hook-log-viewer");
       if (!data.hook_log_exists) {
@@ -1283,6 +1424,27 @@
     }
 
     document.getElementById("btn-refresh-drafts").onclick = () => loadDrafts().catch((e) => showToast(e.message, true));
+    document.getElementById("draft-select-all").onchange = (e) => {
+      if (e.target.checked) {
+        for (const id of currentDraftIds) selectedDraftIds.add(id);
+      } else {
+        selectedDraftIds.clear();
+      }
+      document.querySelectorAll("#drafts-list .draft-check").forEach((cb) => {
+        cb.checked = e.target.checked;
+      });
+      updateBulkBar();
+    };
+    async function runBulkReview(action) {
+      const ids = Array.from(selectedDraftIds);
+      if (!ids.length) return;
+      const res = await apiJson("/api/drafts/bulk", "POST", { memory_ids: ids, action });
+      selectedDraftIds.clear();
+      showToast(`Bulk ${action}: ${res.processed.length} processed, ${res.skipped.length} skipped`);
+      await refreshCore();
+    }
+    document.getElementById("btn-bulk-approve").onclick = () => runBulkReview("approve").catch((e) => showToast(e.message, true));
+    document.getElementById("btn-bulk-reject").onclick = () => runBulkReview("reject").catch((e) => showToast(e.message, true));
     document.getElementById("btn-search").onclick = () => runSearch().catch((e) => showToast(e.message, true));
     document.getElementById("btn-ask").onclick = () => runAsk().catch((e) => showToast(e.message, true));
     document.getElementById("toggle-breakdown").onchange = () => runSearch().catch((e) => showToast(e.message, true));

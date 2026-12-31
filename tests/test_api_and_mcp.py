@@ -85,6 +85,10 @@ def test_fastapi_dashboard_csrf_guard_and_endpoints(forge_service: MemoryService
         "Vault Health &amp; Eval",
         "Repos, Hooks &amp; Entities",
         "forge.hookRepos.v1",
+        "Bulk Approve",
+        "Possible Duplicate",
+        "Auto-imported commit",
+        "Still Valid",
     ):
         assert tab_text in dash_res.text
     assert "https://cdn." not in dash_res.text
@@ -136,7 +140,7 @@ def test_fastapi_dashboard_csrf_guard_and_endpoints(forge_service: MemoryService
 
     health_res = client.get("/health")
     assert health_res.status_code == 200
-    assert health_res.json()["version"] == __version__ == "0.3.0"
+    assert health_res.json()["version"] == __version__ == "0.4.0"
     assert client.get("/projects").json()["projects"][0]["project"] == "realtime-dashboard"
     assert client.get("/memories/" + ids["public"]).status_code == 200
     assert client.get("/memories/does-not-exist").status_code == 404
@@ -326,7 +330,7 @@ def test_track_b_dashboard_api_endpoints_and_guards(
     vault_res = client.get("/api/health/vault")
     assert vault_res.status_code == 200
     vault = vault_res.json()
-    assert vault["version"] == "0.3.0"
+    assert vault["version"] == "0.4.0"
     assert vault["schema_version"] == "4"
     assert vault["approved"] == 2
     assert vault["drafts"] == 1

@@ -67,21 +67,43 @@ def to_posix_hook_path(path: Path) -> str:
     return path.expanduser().resolve().as_posix()
 
 
+def _active_cli_candidate(allowed_names: tuple[str, ...]) -> Path | None:
+    if not sys.argv:
+        return None
+    raw = str(sys.argv[0]).strip()
+    if not raw or raw in {"-c", "-m"}:
+        return None
+    p = Path(raw)
+    if p.stem.lower() in allowed_names and p.exists() and p.is_file():
+        return p.resolve()
+    return None
+
+
 def resolve_forge_command(
     *,
     home_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> list[str]:
-    """Resolve the Forge executable (or `python -m forge.cli`) using forward-slash native paths."""
+    """Resolve the active CLI executable (`forge-vault` / `forge` / `python -m forge.cli`)."""
+    bin_names = ("forge-vault.exe", "forge.exe") if os.name == "nt" else ("forge-vault", "forge")
     py_dir = Path(sys.executable).resolve().parent
-    exe_name = "forge.exe" if os.name == "nt" else "forge"
-    candidate = py_dir / exe_name
-    if candidate.exists():
-        cmd = [to_posix_hook_path(candidate)]
-    elif which_forge := shutil.which("forge"):
-        cmd = [to_posix_hook_path(Path(which_forge))]
+
+    cmd: list[str] | None = None
+    active_bin = _active_cli_candidate(("forge-vault", "forge"))
+    if active_bin is not None:
+        cmd = [to_posix_hook_path(active_bin)]
     else:
-        cmd = [to_posix_hook_path(Path(sys.executable)), "-m", "forge.cli"]
+        for exe_name in bin_names:
+            candidate = py_dir / exe_name
+            if candidate.exists():
+                cmd = [to_posix_hook_path(candidate)]
+                break
+        if cmd is None:
+            which_cli = shutil.which("forge-vault") or shutil.which("forge")
+            if which_cli:
+                cmd = [to_posix_hook_path(Path(which_cli))]
+        if cmd is None:
+            cmd = [to_posix_hook_path(Path(sys.executable)), "-m", "forge.cli"]
 
     if home_dir is not None:
         cmd.extend(["--home", to_posix_hook_path(normalize_hook_path(home_dir))])
@@ -515,7 +537,7 @@ def inspect_git_hook(repo_path: Path | str, *, stale_seconds: int = 60) -> HookS
         )
 
     # Fallback detection if older un-delimited Forge invocation exists
-    if "forge" in text and "hook run" in text:
+    if ("forge-vault" in text or "forge" in text) and "hook run" in text:
         status = "detached" if "--detach" in text else "legacy"
         return HookStatus(
             repo_path=resolved,

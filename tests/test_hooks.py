@@ -96,7 +96,23 @@ def test_cli_hook_install_and_non_blocking_git_commit_execution(tmp_path: Path) 
 
     home = tmp_path / ".forge_home"
     db = home / "forge.db"
-    assert runner.invoke(app, ["--home", str(home), "--db", str(db), "init"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            [
+                "--home",
+                str(home),
+                "--db",
+                str(db),
+                "init",
+                "--skip-mcp",
+                "--skip-hook",
+                "--import-commits",
+                "0",
+            ],
+        ).exit_code
+        == 0
+    )
     cfg_file = home / "config.toml"
     cfg_file.write_text(
         cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
@@ -210,7 +226,23 @@ def test_hook_ingest_captures_burst_commits_with_limit_5(tmp_path: Path) -> None
 
     home = tmp_path / ".forge_burst"
     db = home / "forge.db"
-    assert runner.invoke(app, ["--home", str(home), "--db", str(db), "init"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            [
+                "--home",
+                str(home),
+                "--db",
+                str(db),
+                "init",
+                "--skip-mcp",
+                "--skip-hook",
+                "--import-commits",
+                "0",
+            ],
+        ).exit_code
+        == 0
+    )
     cfg_file = home / "config.toml"
     cfg_file.write_text(
         cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
@@ -238,3 +270,34 @@ def test_hook_ingest_captures_burst_commits_with_limit_5(tmp_path: Path) -> None
         "feat: burst commit 2",
         "feat: burst commit 3",
     }
+
+
+def test_hook_resolution_prefers_forge_vault_binary(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from forge.ingest.hooks import inspect_git_hook
+
+    fake_bin_dir = tmp_path / "venv_bin"
+    fake_bin_dir.mkdir()
+    fake_py = fake_bin_dir / ("python.exe" if os.name == "nt" else "python")
+    fake_py.write_text("", encoding="utf-8")
+    fake_fv = fake_bin_dir / ("forge-vault.exe" if os.name == "nt" else "forge-vault")
+    fake_fv.write_text("", encoding="utf-8")
+    fake_legacy = fake_bin_dir / ("forge.exe" if os.name == "nt" else "forge")
+    fake_legacy.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    monkeypatch.setattr(sys, "argv", ["pytest"])
+    cmd = resolve_forge_command()
+    assert Path(cmd[0]).name == fake_fv.name
+
+    repo = tmp_path / "fv-hook-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    hook_file = repo / ".git" / "hooks" / "post-commit"
+    hook_file.parent.mkdir(parents=True, exist_ok=True)
+    hook_file.write_text(
+        "#!/bin/sh\nforge-vault hook run . --detach </dev/null >/dev/null 2>&1 || true\n",
+        encoding="utf-8",
+    )
+    assert inspect_git_hook(repo).status == "detached"

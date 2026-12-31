@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
+import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +14,7 @@ from typing import TYPE_CHECKING
 import click
 import typer
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -37,7 +41,7 @@ if TYPE_CHECKING:
     from forge.services.memory_service import MemoryService
 
 app = typer.Typer(
-    name="forge",
+    name="forge-vault",
     help="Local-first, privacy-preserving engineering memory graph.",
     no_args_is_help=True,
 )
@@ -45,7 +49,7 @@ hook_app = typer.Typer(help="Install or remove non-blocking git post-commit hook
 app.add_typer(hook_app, name="hook")
 entity_app = typer.Typer(help="Inspect and merge duplicate graph entities.")
 app.add_typer(entity_app, name="entity")
-autostart_app = typer.Typer(help="Manage hidden background startup for `forge serve`.")
+autostart_app = typer.Typer(help="Manage hidden background startup for `forge-vault serve`.")
 app.add_typer(autostart_app, name="autostart")
 console = Console()
 
@@ -77,9 +81,17 @@ class _CLIState:
 _state = _CLIState()
 
 
+def _resolve_prog_name() -> str:
+    if sys.argv:
+        stem = Path(str(sys.argv[0])).stem.lower()
+        if stem in {"forge-vault", "forge"}:
+            return stem
+    return "forge-vault"
+
+
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"forge {__version__}")
+        typer.echo(f"{_resolve_prog_name()} {__version__}")
         raise typer.Exit(code=0)
 
 
@@ -102,31 +114,209 @@ def main_callback(
     _state.db_path = db
 
 
+_SAMPLE_STOPWORDS = frozenset(
+    {
+        "feat",
+        "fix",
+        "chore",
+        "docs",
+        "refactor",
+        "test",
+        "tests",
+        "style",
+        "perf",
+        "build",
+        "ci",
+        "init",
+        "initial",
+        "commit",
+        "update",
+        "updated",
+        "add",
+        "added",
+        "remove",
+        "removed",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "when",
+        "where",
+        "what",
+        "using",
+        "use",
+        "and",
+        "the",
+        "for",
+        "via",
+    }
+)
+
+
+def _detect_git_root(repo_path: Path) -> Path | None:
+    resolved = repo_path.expanduser().resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return Path(proc.stdout.strip()).resolve()
+
+
+def _pick_sample_search_query(
+    svc: MemoryService, imported_ids: list[str], fallback_name: str
+) -> str:
+    for mid in imported_ids:
+        item = svc.get_memory(mid)
+        if item is None:
+            continue
+        for ent, _lk in item.entities:
+            if ent.kind == EntityKind.TECHNOLOGY.value and len(ent.name) >= 2:
+                return ent.name
+        for tok in re.findall(r"[A-Za-z0-9_.-]{3,}", item.memory.title):
+            if tok.lower() not in _SAMPLE_STOPWORDS:
+                return tok
+    return fallback_name
+
+
 @app.command()
 def init(
+    repo: Path = typer.Option(
+        Path("."), "--repo", help="Git repository path to wire hook and seed initial commits."
+    ),
+    import_commits: int = typer.Option(
+        25,
+        "--import-commits",
+        min=0,
+        help="Recent non-noise commits to import (0 skips).",
+    ),
+    skip_mcp: bool = typer.Option(False, "--skip-mcp", help="Skip MCP client auto-configuration."),
+    skip_hook: bool = typer.Option(
+        False, "--skip-hook", help="Skip git post-commit hook installation."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview onboarding steps without writing files or DB changes."
+    ),
+    mcp_clients: str = typer.Option(
+        "auto",
+        "--mcp-clients",
+        help="MCP clients to configure: auto|antigravity|cursor|claude|none",
+    ),
     force_config: bool = typer.Option(
         False, "--force-config", help="Overwrite existing config.toml with defaults."
     ),
 ) -> None:
-    """Initialize Forge local directory, config.toml, and SQLite database."""
+    """Initialize Forge, wire MCP clients + git hook, import commits, and demo search."""
+    from forge.services.mcp_wiring import VALID_MCP_CLIENT_CHOICES, configure_mcp_clients
     from forge.services.memory_service import MemoryService
+    from forge.services.repo_registry import RepoRegistry
+
+    norm_clients = "none" if skip_mcp else mcp_clients.strip().lower()
+    if norm_clients not in VALID_MCP_CLIENT_CHOICES:
+        console.print(
+            f"[red]Invalid --mcp-clients '{mcp_clients}'. "
+            f"Choose from: {', '.join(VALID_MCP_CLIENT_CHOICES)}[/red]"
+        )
+        raise typer.Exit(code=1)
 
     cfg = _state.get_config()
-    cfg_path = save_config(cfg, overwrite=force_config)
-    svc = MemoryService(cfg)
-    emb_label = f"{svc.embedding_provider.provider_name} ({svc.embedding_provider.model_name})"
-    vec_label = "enabled" if svc.db.vec_enabled else "unavailable (fallback mode)"
-    console.print(
-        Panel.fit(
-            f"[bold green]Forge initialized[/bold green]\n"
-            f"Database: {svc.db.db_path}\n"
-            f"Config:   {cfg_path}\n"
-            f"sqlite-vec: {vec_label}\n"
-            f"Embeddings: {emb_label}\n"
-            f"LLM mode:   {svc.llm_provider.provider_name}",
-            title="Forge",
-        )
+    cfg_path = cfg.resolved_config_path()
+    db_path = cfg.resolved_db_path()
+    svc: MemoryService | None = None
+    if not dry_run:
+        cfg_path = save_config(cfg, overwrite=force_config)
+        svc = MemoryService(cfg)
+
+    mcp_results = configure_mcp_clients(
+        clients=norm_clients,
+        home_dir=_state.home_dir,
+        db_path=_state.db_path,
+        dry_run=dry_run,
     )
+
+    git_root = _detect_git_root(repo)
+    hook_note = "skipped (not a git repo)"
+    if git_root is not None:
+        if skip_hook:
+            hook_note = f"skipped (--skip-hook) [{git_root}]"
+        elif dry_run:
+            hook_note = f"would install detached post-commit hook + register {git_root}"
+        else:
+            hook_res = install_git_hook(
+                git_root,
+                home_dir=_state.home_dir,
+                db_path=_state.db_path,
+            )
+            RepoRegistry(cfg.resolved_home()).register_repo(git_root)
+            hook_note = f"installed at {hook_res.hook_path} (registered in repos.json)"
+
+    import_note = "skipped"
+    imported_ids: list[str] = []
+    if git_root is not None and import_commits > 0:
+        if dry_run:
+            import_note = (
+                f"would ingest up to {import_commits} commits "
+                "(labeled Auto-imported commit, 0.60x signal weight)"
+            )
+        elif svc is not None:
+            ing = svc.ingest_git(git_root, limit=import_commits)
+            imported_ids = list(ing.imported_ids)
+            import_note = (
+                f"imported={ing.imported_count}, duplicates={ing.skipped_duplicates}, "
+                f"noise_skipped={ing.skipped_noise} "
+                "[Auto-imported commit (low signal weight, 0.60x)]"
+            )
+
+    mode_banner = "Forge Onboarding Preview (Dry Run)" if dry_run else "Forge Initialized"
+    mcp_lines: list[str] = []
+    if not mcp_results:
+        mcp_lines.append("none")
+    for res in mcp_results:
+        bak_suffix = f" (backup: {res.backup_path.name})" if res.backup_path else ""
+        mcp_lines.append(f"{res.client}: {res.status}{bak_suffix} — {res.config_path}")
+
+    prog = _resolve_prog_name()
+    summary_lines = [
+        f"[bold green]{mode_banner}[/bold green]",
+        f"Database:       {db_path}",
+        f"Config:         {cfg_path}",
+        f"Git Hook:       {hook_note}",
+        f"Git Backfill:   {import_note}",
+        "MCP Clients:    " + "\n                ".join(mcp_lines),
+        f"Next Step:      Run `{prog} serve` and open http://127.0.0.1:{cfg.server.port}/",
+    ]
+    console.print(Panel.fit("\n".join(summary_lines), title="Forge Init"))
+
+    if not dry_run and svc is not None and imported_ids:
+        fallback_q = git_root.name if git_root else "app"
+        sample_q = _pick_sample_search_query(svc, imported_ids, fallback_q)
+        sample_hits = svc.retriever.search(sample_q, limit=3, log_search=False)
+        if sample_hits:
+            sample_tbl = Table(title=f"Sample Search Demo: '{sample_q}'")
+            sample_tbl.add_column("ID", style="cyan", no_wrap=True)
+            sample_tbl.add_column("Type & Signal Weight", style="magenta")
+            sample_tbl.add_column("Score", justify="right")
+            sample_tbl.add_column("Title")
+            for hit in sample_hits:
+                type_label = (
+                    "Auto-imported commit (low signal weight, 0.60x)"
+                    if hit.memory.type == MemoryType.COMMIT.value
+                    else hit.memory.type
+                )
+                sample_tbl.add_row(
+                    hit.memory.id,
+                    type_label,
+                    f"{hit.score:.3f}",
+                    Text(hit.memory.title),
+                )
+            console.print(sample_tbl)
 
 
 @app.command()
@@ -341,6 +531,7 @@ def search(
                 "occurred_at": h.memory.occurred_at.isoformat(),
                 "score": h.score,
                 "superseded_by": h.superseded_by,
+                "stale_warnings": h.stale_warnings,
                 "breakdown": asdict(h.breakdown),
                 "citations": [_format_artifact_citation(a) for a in h.artifacts],
             }
@@ -364,12 +555,16 @@ def search(
     for hit in hits:
         m = hit.memory
         cites = ", ".join(_format_artifact_citation(a) for a in hit.artifacts) or "-"
-        desc = m.title
+        desc = rich_escape(m.title)
+        if m.type == MemoryType.COMMIT.value:
+            desc += " [dim](Auto-imported commit, 0.60x weight)[/dim]"
         if hit.superseded_by:
             desc += f" [yellow][SUPERSEDED by {', '.join(hit.superseded_by)}][/yellow]"
+        for sw in hit.stale_warnings:
+            desc += f"\n[yellow]{rich_escape(sw)}[/yellow]"
         if m.lesson:
-            desc += f"\n[dim]Lesson: {m.lesson}[/dim]"
-        desc += f"\n[dim]Evidence: {cites}[/dim]"
+            desc += f"\n[dim]Lesson: {rich_escape(m.lesson)}[/dim]"
+        desc += f"\n[dim]Evidence: {rich_escape(cites)}[/dim]"
         if explain:
             bd = hit.breakdown
             sup_info = f" sup={bd.superseded_penalty}" if bd.superseded_by else ""
@@ -452,6 +647,8 @@ def show(memory_id: str = typer.Argument(..., help="Memory ID to inspect.")) -> 
     ]
     if item.superseded_by:
         lines.append(f"[yellow]Superseded by: {', '.join(item.superseded_by)}[/yellow]")
+    for sw in item.stale_warnings:
+        lines.append(f"[yellow]{rich_escape(sw)}[/yellow]")
     lines.append("")
     if m.what_happened:
         lines.append(f"[bold]What happened:[/bold] {m.what_happened}")
@@ -682,10 +879,17 @@ def drafts() -> None:
     for item in items:
         m = item.memory
         proposed = [e.name for e, link in item.entities if link.status == "proposed"]
-        console.print(
-            f"[cyan]{m.id}[/cyan] [{m.status}] {m.title} "
+        line = (
+            f"[cyan]{m.id}[/cyan] [{m.status}] {rich_escape(m.title)} "
             f"(proposed entities: {', '.join(proposed) or 'none'})"
         )
+        if item.potential_duplicates:
+            top_dup = item.potential_duplicates[0]
+            line += (
+                f"\n  [yellow]Possible duplicate: {top_dup['id']} "
+                f"({rich_escape(top_dup['title'])}) — {rich_escape(top_dup['reason'])}[/yellow]"
+            )
+        console.print(line)
 
 
 @app.command()
@@ -1041,7 +1245,7 @@ def autostart_install(
         False, "--dry-run", help="Preview generated launcher without writing to startup folder."
     ),
 ) -> None:
-    """Install a hidden background startup launcher for `forge serve`."""
+    """Install a hidden background startup launcher for `forge-vault serve`."""
     from forge.services.autostart import install_autostart
 
     try:

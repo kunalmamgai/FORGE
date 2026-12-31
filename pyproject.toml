@@ -3,13 +3,33 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "forge-memory"
-version = "0.3.0"
+name = "forge-vault"
+version = "0.4.0"
 description = "Local-first, privacy-preserving engineering memory graph with hybrid search, evidence linking, and MCP server."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
-authors = [{ name = "Forge Contributors" }]
+license = { text = "Apache-2.0" }
+authors = [{ name = "Kunal Mamgai" }]
+keywords = [
+    "engineering-memory",
+    "knowledge-graph",
+    "sqlite",
+    "fts5",
+    "sqlite-vec",
+    "mcp",
+    "local-first",
+    "developer-tools",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development",
+]
 dependencies = [
     "typer>=0.12.0",
     "rich>=13.7.0",
@@ -26,6 +46,12 @@ dependencies = [
     "numpy>=1.26.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/kunalmamgai/FORGE"
+Repository = "https://github.com/kunalmamgai/FORGE"
+Issues = "https://github.com/kunalmamgai/FORGE/issues"
+Changelog = "https://github.com/kunalmamgai/FORGE/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 sentence-transformers = [
     "sentence-transformers>=3.0.0",
@@ -37,7 +63,7 @@ dev = [
 ]
 
 [project.scripts]
-forge = "forge.cli:main"
+forge-vault = "forge.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/forge"]

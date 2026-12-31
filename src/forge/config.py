@@ -51,6 +51,7 @@ class RetrievalConfig(BaseModel):
     min_vector_similarity: float = 0.35
     exact_match_boost: float = 1.5
     superseded_multiplier: float = 0.5
+    duplicate_similarity_threshold: float = 0.88
     type_multipliers: dict[str, float] = Field(
         default_factory=lambda: {
             "decision": 1.15,

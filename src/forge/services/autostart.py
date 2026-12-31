@@ -54,22 +54,29 @@ def _resolve_platform(platform_name: str | None = None) -> str:
 
 
 def resolve_global_forge_executable() -> list[str]:
-    """Resolve `forge` CLI command, preferring the global executable over `-m forge.cli`."""
-    which_forge = shutil.which("forge")
-    if which_forge:
-        return [str(Path(which_forge).expanduser().resolve())]
+    """Resolve active Forge CLI binary (`forge-vault` preferred over `forge` / `-m forge.cli`)."""
+    if sys.argv:
+        raw_arg0 = str(sys.argv[0]).strip()
+        if raw_arg0 and raw_arg0 not in {"-c", "-m"}:
+            p0 = Path(raw_arg0)
+            if p0.stem.lower() in {"forge-vault", "forge"} and p0.exists() and p0.is_file():
+                return [str(p0.resolve())]
 
-    local_bin = (
-        Path.home() / ".local" / "bin" / ("forge.exe" if os.name == "nt" else "forge")
-    )
-    if local_bin.exists():
-        return [str(local_bin.resolve())]
+    for name in ("forge-vault", "forge"):
+        if which_cli := shutil.which(name):
+            return [str(Path(which_cli).expanduser().resolve())]
 
-    py_sibling = Path(sys.executable).resolve().parent / (
-        "forge.exe" if os.name == "nt" else "forge"
-    )
-    if py_sibling.exists():
-        return [str(py_sibling.resolve())]
+    bin_names = ("forge-vault.exe", "forge.exe") if os.name == "nt" else ("forge-vault", "forge")
+    for bin_name in bin_names:
+        local_bin = Path.home() / ".local" / "bin" / bin_name
+        if local_bin.exists():
+            return [str(local_bin.resolve())]
+
+    py_parent = Path(sys.executable).resolve().parent
+    for bin_name in bin_names:
+        py_sibling = py_parent / bin_name
+        if py_sibling.exists():
+            return [str(py_sibling.resolve())]
 
     return [str(Path(sys.executable).resolve()), "-m", "forge.cli"]
 

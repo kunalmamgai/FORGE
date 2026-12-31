@@ -62,6 +62,7 @@ def _format_hydrated_for_mcp(item: HydratedMemory) -> dict[str, Any]:
         "tags": mem.tags,
         "citations": item.citation_strings(),
         "superseded_by": item.superseded_by,
+        "stale_warnings": item.stale_warnings,
         "artifacts": [
             {
                 "kind": a.kind,
@@ -99,6 +100,7 @@ def _format_hit_for_mcp(hit: SearchHit) -> dict[str, Any]:
         "tags": mem.tags,
         "citations": citations,
         "superseded_by": hit.superseded_by,
+        "stale_warnings": hit.stale_warnings,
         "entities": [
             {"kind": ent.kind, "name": ent.name, "relation": link.relation}
             for ent, link in hit.entities
@@ -338,17 +340,28 @@ def create_mcp_server(
             deduplicate=True,
         )
         mem = res.hydrated.memory
+        potential_dups = svc.find_potential_duplicates(res.hydrated)
+        if res.deduplicated:
+            msg = f"Existing {mem.status} memory matched by content hash."
+        else:
+            msg = (
+                f"Draft created. Confirm with `forge-vault confirm {mem.id}` "
+                "to make it searchable."
+            )
+            if potential_dups:
+                top_dup = potential_dups[0]
+                msg += (
+                    f" Note: {len(potential_dups)} possible duplicate(s) detected "
+                    f"(closest: {top_dup['id']} '{top_dup['title']}')."
+                )
         return {
             "memory_id": mem.id,
             "status": mem.status,
             "outcome": mem.outcome,
             "deduplicated": res.deduplicated,
             "redacted_counts": res.redacted_counts,
-            "message": (
-                f"Existing {mem.status} memory matched by content hash."
-                if res.deduplicated
-                else f"Draft created. Confirm with `forge confirm {mem.id}` to make it searchable."
-            ),
+            "potential_duplicates": potential_dups,
+            "message": msg,
         }
 
     return mcp

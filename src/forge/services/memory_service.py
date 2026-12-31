@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import deque
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from forge.config import ForgeConfig, canonicalize_entity_name
 from forge.db.engine import DatabaseManager, unpack_vector
 from forge.db.models import (
     Artifact,
+    ArtifactKind,
     Entity,
     EntityKind,
     EntityLinkStatus,
@@ -51,6 +53,10 @@ from forge.providers.factory import (
 )
 from forge.retrieval.search import HybridRetriever, SearchFilters, SearchHit
 from forge.security.redactor import SecretRedactor
+from forge.services.repo_registry import RepoRegistry
+from forge.services.staleness import StaleCheckService
+
+_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 @dataclass
@@ -61,6 +67,8 @@ class HydratedMemory:
     artifacts: list[Artifact] = field(default_factory=list)
     entities: list[tuple[Entity, MemoryEntity]] = field(default_factory=list)
     links: list[MemoryLink] = field(default_factory=list)
+    stale_warnings: list[str] = field(default_factory=list)
+    potential_duplicates: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def superseded_by(self) -> list[str]:
@@ -212,6 +220,15 @@ class EntityListItem:
     memory_count: int
 
 
+@dataclass
+class BulkReviewResult:
+    """Summary of bulk draft confirmation or rejection."""
+
+    action: str
+    processed: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
 _UNSET = object()
 
 
@@ -236,6 +253,9 @@ class MemoryService:
             reranker=self.reranker_provider,
             entity_aliases=config.entities.aliases,
         )
+        resolved_home = config.resolved_home()
+        self.repo_registry = RepoRegistry(resolved_home)
+        self.stale_checker = StaleCheckService(resolved_home)
 
     def _get_or_create_artifact(self, sess: Session, spec: EvidenceSpec) -> Artifact:
         return self.db.get_or_create_artifact(
@@ -992,9 +1012,145 @@ class MemoryService:
                 if (lk.target_id if lk.source_id == memory_id else lk.source_id) in active_peers
             ]
 
-        return HydratedMemory(memory=mem, artifacts=arts, entities=ents, links=links)
+        hydrated = HydratedMemory(memory=mem, artifacts=arts, entities=ents, links=links)
+        hydrated.stale_warnings = self.stale_checker.check_memory(mem, arts).warnings
+        return hydrated
 
-    def list_drafts(self) -> list[HydratedMemory]:
+    def find_potential_duplicates(
+        self,
+        target: HydratedMemory,
+        *,
+        similarity_threshold: float | None = None,
+        title_overlap_threshold: float = 0.75,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Detect likely duplicate approved or draft memories using vectors + heuristics."""
+        sim_thresh = (
+            float(similarity_threshold)
+            if similarity_threshold is not None
+            else float(self.config.retrieval.duplicate_similarity_threshold)
+        )
+        target_mem = target.memory
+        target_tokens = set(_TITLE_TOKEN_RE.findall(target_mem.title.lower()))
+        target_commit_shas = {
+            a.sha.lower()
+            for a in target.artifacts
+            if a.kind == ArtifactKind.COMMIT.value and a.sha
+        }
+
+        with Session(self.db.engine) as sess:
+            candidates = list(
+                sess.exec(
+                    select(Memory).where(
+                        Memory.deleted_at.is_(None),
+                        Memory.status.in_([MemoryStatus.APPROVED.value, MemoryStatus.DRAFT.value]),
+                        Memory.id != target_mem.id,
+                    )
+                ).all()
+            )
+            if not candidates:
+                return []
+
+            cand_ids = {c.id for c in candidates}
+            sha_by_mid: dict[str, set[str]] = {}
+            if target_commit_shas:
+                commit_rows = sess.exec(
+                    select(MemoryArtifact.memory_id, Artifact.sha)
+                    .join(Artifact, Artifact.id == MemoryArtifact.artifact_id)
+                    .where(
+                        MemoryArtifact.memory_id.in_(list(cand_ids)),
+                        Artifact.kind == ArtifactKind.COMMIT.value,
+                        Artifact.sha.is_not(None),
+                    )
+                ).all()
+                for mid, sha in commit_rows:
+                    if sha:
+                        sha_by_mid.setdefault(mid, set()).add(sha.lower())
+
+            emb_rows = list(
+                sess.exec(
+                    select(MemoryEmbedding).where(
+                        MemoryEmbedding.memory_id.in_(list(cand_ids | {target_mem.id}))
+                    )
+                ).all()
+            )
+
+        vec_by_mid: dict[str, np.ndarray] = {}
+        for row in emb_rows:
+            arr = np.asarray(unpack_vector(row.vector_blob), dtype=np.float32)
+            if arr.size:
+                vec_by_mid[row.memory_id] = arr
+
+        if self.embedding_provider.is_available:
+            to_embed_ids: list[str] = []
+            to_embed_texts: list[str] = []
+            if target_mem.id not in vec_by_mid:
+                to_embed_ids.append(target_mem.id)
+                to_embed_texts.append(target_mem.normalized_text)
+            for cand in candidates:
+                if cand.id not in vec_by_mid and len(to_embed_ids) < 25:
+                    to_embed_ids.append(cand.id)
+                    to_embed_texts.append(cand.normalized_text)
+            if to_embed_texts:
+                try:
+                    embs = self.embedding_provider.embed_documents(to_embed_texts)
+                    for mid, raw_v in zip(to_embed_ids, embs, strict=True):
+                        arr = np.asarray(raw_v, dtype=np.float32)
+                        if arr.size:
+                            vec_by_mid[mid] = arr
+                except Exception:
+                    if not self.config.embedding.fallback_to_fts_on_error:
+                        raise
+
+        target_vec = vec_by_mid.get(target_mem.id)
+        target_norm = float(np.linalg.norm(target_vec)) if target_vec is not None else 0.0
+
+        matches: list[dict[str, Any]] = []
+        for cand in candidates:
+            reasons: list[str] = []
+            best_score = 0.0
+
+            if (
+                target_commit_shas
+                and cand.type == target_mem.type
+                and (target_commit_shas & sha_by_mid.get(cand.id, set()))
+            ):
+                reasons.append("identical commit SHA & type")
+                best_score = max(best_score, 1.0)
+
+            if target_tokens:
+                cand_tokens = set(_TITLE_TOKEN_RE.findall(cand.title.lower()))
+                if cand_tokens:
+                    union = target_tokens | cand_tokens
+                    jaccard = len(target_tokens & cand_tokens) / len(union)
+                    if jaccard >= title_overlap_threshold:
+                        reasons.append(f"title overlap ({jaccard:.0%})")
+                        best_score = max(best_score, jaccard)
+
+            if target_vec is not None and target_norm > 0.0 and cand.id in vec_by_mid:
+                cand_vec = vec_by_mid[cand.id]
+                cand_norm = float(np.linalg.norm(cand_vec))
+                if cand_vec.shape == target_vec.shape and cand_norm > 0.0:
+                    cos = float(np.dot(target_vec, cand_vec) / (target_norm * cand_norm))
+                    if cos >= sim_thresh:
+                        reasons.append(f"vector similarity ({cos:.2f})")
+                        best_score = max(best_score, cos)
+
+            if reasons:
+                matches.append(
+                    {
+                        "id": cand.id,
+                        "title": cand.title,
+                        "status": cand.status,
+                        "similarity": round(best_score, 4),
+                        "reason": "; ".join(reasons),
+                    }
+                )
+
+        matches.sort(key=lambda m: (-float(m["similarity"]), 0 if m["status"] == "approved" else 1))
+        return matches[:limit]
+
+    def list_drafts(self, *, include_duplicates: bool = True) -> list[HydratedMemory]:
         """Return all active memories in `draft` status or with proposed entity edges."""
         with Session(self.db.engine) as sess:
             draft_ids = set(
@@ -1020,8 +1176,113 @@ class MemoryService:
         for mid in sorted(draft_ids | proposed_ids):
             item = self.get_memory(mid)
             if item is not None:
+                if include_duplicates:
+                    item.potential_duplicates = self.find_potential_duplicates(item)
                 results.append(item)
         return results
+
+    def bulk_review_drafts(
+        self,
+        memory_ids: list[str],
+        *,
+        action: str,
+        confirm_entities: bool = True,
+    ) -> BulkReviewResult:
+        """Approve or reject multiple pending drafts in one ORM transaction + batch index sync."""
+        norm_action = (action or "").strip().lower()
+        if norm_action not in {"approve", "reject"}:
+            raise ValueError("Bulk review action must be 'approve' or 'reject'.")
+
+        ordered_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in memory_ids:
+            cleaned = str(raw_id or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                ordered_ids.append(cleaned)
+
+        processed: list[str] = []
+        skipped: list[str] = []
+        approved_payloads: list[tuple[str, str, str]] = []
+        now = datetime.now(UTC)
+
+        with self.db.session() as sess:
+            for mid in ordered_ids:
+                mem = sess.get(Memory, mid)
+                if (
+                    mem is None
+                    or mem.deleted_at is not None
+                    or mem.status != MemoryStatus.DRAFT.value
+                ):
+                    skipped.append(mid)
+                    continue
+
+                if norm_action == "approve":
+                    mem.status = MemoryStatus.APPROVED.value
+                    mem.updated_at = now
+                    sess.add(mem)
+                    if confirm_entities:
+                        links = sess.exec(
+                            select(MemoryEntity).where(
+                                MemoryEntity.memory_id == mid,
+                                MemoryEntity.status == EntityLinkStatus.PROPOSED.value,
+                            )
+                        ).all()
+                        for link in links:
+                            link.status = EntityLinkStatus.CONFIRMED.value
+                            sess.add(link)
+                    approved_payloads.append((mid, mem.content_hash, mem.normalized_text))
+                else:
+                    mem.status = MemoryStatus.ARCHIVED.value
+                    mem.embedding_id = None
+                    mem.updated_at = now
+                    sess.add(mem)
+                    sess.flush()
+                    for emb in sess.exec(
+                        select(MemoryEmbedding).where(MemoryEmbedding.memory_id == mid)
+                    ).all():
+                        sess.delete(emb)
+                    links = sess.exec(
+                        select(MemoryEntity).where(
+                            MemoryEntity.memory_id == mid,
+                            MemoryEntity.status == EntityLinkStatus.PROPOSED.value,
+                        )
+                    ).all()
+                    for link in links:
+                        link.status = EntityLinkStatus.REJECTED.value
+                        sess.add(link)
+                processed.append(mid)
+
+        # Post-commit FTS5 and sqlite-vec synchronization outside ORM write session.
+        if norm_action == "approve" and processed:
+            for mid, _c_hash, _norm in approved_payloads:
+                self.db.sync_memory_fts(mid)
+            if self.embedding_provider.is_available:
+                try:
+                    texts = [norm for _mid, _c_hash, norm in approved_payloads]
+                    vectors = self.embedding_provider.embed_documents(texts)
+                    if vectors and len(vectors) == len(approved_payloads):
+                        batch = [
+                            (mid, c_hash, vec)
+                            for (mid, c_hash, _norm), vec in zip(
+                                approved_payloads, vectors, strict=True
+                            )
+                        ]
+                        self.db.save_embeddings_batch(
+                            batch,
+                            model_name=self.embedding_provider.model_name,
+                            embedding_version=self.config.embedding.version,
+                            chunking_strategy=self.config.embedding.chunking_strategy,
+                        )
+                except Exception:
+                    if not self.config.embedding.fallback_to_fts_on_error:
+                        raise
+        elif norm_action == "reject" and processed:
+            for mid in processed:
+                self.db.delete_memory_fts(mid)
+            self.db.delete_vec_embeddings_batch(processed)
+
+        return BulkReviewResult(action=norm_action, processed=processed, skipped=skipped)
 
     def confirm_draft(self, memory_id: str, *, confirm_entities: bool = True) -> HydratedMemory:
         """Approve a draft memory and optionally confirm its proposed entity links."""
@@ -1108,6 +1369,11 @@ class MemoryService:
             sess.flush()
             return review
 
+    def _attach_stale_to_hits(self, hits: list[SearchHit]) -> list[SearchHit]:
+        for hit in hits:
+            hit.stale_warnings = self.stale_checker.check_memory(hit.memory, hit.artifacts).warnings
+        return hits
+
     def search(
         self,
         query: str,
@@ -1118,7 +1384,55 @@ class MemoryService:
         caller: str = "unknown",
     ) -> list[SearchHit]:
         """Run hybrid retrieval."""
-        return self.retriever.search(query, limit=limit, filters=filters, mode=mode, caller=caller)
+        hits = self.retriever.search(query, limit=limit, filters=filters, mode=mode, caller=caller)
+        return self._attach_stale_to_hits(hits)
+
+    def acknowledge_stale_memory(self, memory_id: str) -> str:
+        """Record a 'Still Valid' baseline timestamp clearing `modified` warnings."""
+        if self.get_memory(memory_id) is None:
+            raise KeyError(f"Memory '{memory_id}' not found.")
+        return self.stale_checker.acknowledge_memory(memory_id)
+
+    def get_stale_memories(self) -> list[dict[str, Any]]:
+        """Inspect approved active memories with linked files and return any flagged stale."""
+        with Session(self.db.engine) as sess:
+            rows = sess.exec(
+                select(MemoryArtifact.memory_id, Memory, Artifact)
+                .join(Memory, Memory.id == MemoryArtifact.memory_id)
+                .join(Artifact, Artifact.id == MemoryArtifact.artifact_id)
+                .where(
+                    Memory.status == MemoryStatus.APPROVED.value,
+                    Memory.deleted_at.is_(None),
+                    Artifact.kind.in_([ArtifactKind.FILE.value, ArtifactKind.COMMIT.value]),
+                )
+            ).all()
+
+        mem_map: dict[str, Memory] = {}
+        arts_by_mid: dict[str, list[Artifact]] = {}
+        for mid, mem, art in rows:
+            mem_map[mid] = mem
+            arts_by_mid.setdefault(mid, []).append(art)
+
+        stale_items: list[dict[str, Any]] = []
+        for mid, mem in mem_map.items():
+            arts = arts_by_mid.get(mid, [])
+            if not any(a.kind == ArtifactKind.FILE.value for a in arts):
+                continue
+            report = self.stale_checker.check_memory(mem, arts)
+            if report.status in {"modified", "deleted"}:
+                stale_items.append(
+                    {
+                        "id": mem.id,
+                        "title": mem.title,
+                        "type": mem.type,
+                        "project": mem.project,
+                        "status": report.status,
+                        "warnings": report.warnings,
+                        "artifacts": [asdict(a) for a in report.artifacts],
+                    }
+                )
+        stale_items.sort(key=lambda x: (0 if x["status"] == "deleted" else 1, x["title"].lower()))
+        return stale_items
 
     def get_project_timeline(
         self,
@@ -1309,7 +1623,8 @@ class MemoryService:
             or bool(hit.memory.lesson)
             or bool(hit.memory.fix)
         ]
-        return failures[:limit] if failures else candidates[:limit]
+        picked = failures[:limit] if failures else candidates[:limit]
+        return self._attach_stale_to_hits(picked)
 
     def ask(
         self,
@@ -1965,7 +2280,11 @@ class MemoryService:
         clamped_limit = max(1, min(limit, 200))
         norm_caller = caller.strip().lower() if caller and caller.strip() else None
         with Session(self.db.engine) as sess:
-            stmt = select(SearchLog).order_by(SearchLog.created_at.desc())
+            stmt = (
+                select(SearchLog)
+                .where(SearchLog.query != "*", SearchLog.query != "")
+                .order_by(SearchLog.created_at.desc())
+            )
             if norm_caller:
                 stmt = stmt.where(SearchLog.caller == norm_caller)
             logs = list(sess.exec(stmt.limit(clamped_limit)).all())

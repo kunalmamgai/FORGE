@@ -251,7 +251,12 @@ def test_type_multipliers_boost_decisions_and_bugs_over_commits_and_explain(
     home = tmp_path / ".forge_explain"
     db_path = home / "forge.db"
     base = ["--home", str(home), "--db", str(db_path)]
-    assert runner.invoke(app, [*base, "init"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app, [*base, "init", "--skip-mcp", "--skip-hook", "--import-commits", "0"]
+        ).exit_code
+        == 0
+    )
     cfg_file = home / "config.toml"
     cfg_file.write_text(
         cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
@@ -550,7 +555,12 @@ def test_exact_sha_filename_and_vector_similarity_gating(
     home = tmp_path / ".forge_exact_explain"
     db_path = home / "forge.db"
     base = ["--home", str(home), "--db", str(db_path)]
-    assert runner.invoke(app, [*base, "init"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app, [*base, "init", "--skip-mcp", "--skip-hook", "--import-commits", "0"]
+        ).exit_code
+        == 0
+    )
     cfg_file = home / "config.toml"
     cfg_file.write_text(
         cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
@@ -685,7 +695,23 @@ def test_repair_index_and_idempotent_vector_persistence(
     runner = CliRunner()
     cli_home = tmp_path / ".forge_repair_cli"
     cli_db = cli_home / "forge.db"
-    assert runner.invoke(app, ["--home", str(cli_home), "--db", str(cli_db), "init"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            [
+                "--home",
+                str(cli_home),
+                "--db",
+                str(cli_db),
+                "init",
+                "--skip-mcp",
+                "--skip-hook",
+                "--import-commits",
+                "0",
+            ],
+        ).exit_code
+        == 0
+    )
     res_rep = runner.invoke(
         app, ["--home", str(cli_home), "--db", str(cli_db), "repair", "--dry-run"]
     )
@@ -732,6 +758,18 @@ def test_search_telemetry_callers_wildcard_suppression_and_activity(
 
     # Deleting the returned memory must not break get_search_activity or `forge activity`
     forge_service.delete_memory(m_id, hard=False)
+    # Seed a legacy '*' wildcard log row and verify get_search_activity excludes it cleanly
+    with forge_service.db.session() as sess:
+        sess.add(
+            SearchLog(query="*", mode="hybrid", caller="unknown", latency_ms=10.0, result_count=5)
+        )
+
+    all_activity = forge_service.get_search_activity(limit=20)
+    assert len(all_activity) == 2
+    assert all(item.query != "*" for item in all_activity)
+    with Session(forge_service.db.engine) as sess:
+        assert sess.exec(select(SearchLog).where(SearchLog.query == "*")).first() is not None
+
     web_activity = forge_service.get_search_activity(caller="web", limit=10)
     assert len(web_activity) == 1
     assert web_activity[0].caller == "web"

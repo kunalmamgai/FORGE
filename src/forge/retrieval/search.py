@@ -206,6 +206,7 @@ class SearchHit:
     artifacts: list[Artifact] = field(default_factory=list)
     entities: list[tuple[Entity, MemoryEntity]] = field(default_factory=list)
     superseded_by: list[str] = field(default_factory=list)
+    stale_warnings: list[str] = field(default_factory=list)
     score: float = 0.0
     breakdown: ScoreBreakdown = field(default_factory=ScoreBreakdown)
 

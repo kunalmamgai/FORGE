@@ -216,7 +216,12 @@ def test_cli_edit_noop_and_lifecycle_commands(
     db_path = home_dir / "forge.db"
     base = ["--home", str(home_dir), "--db", str(db_path)]
 
-    assert runner.invoke(app, [*base, "init"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app, [*base, "init", "--skip-mcp", "--skip-hook", "--import-commits", "0"]
+        ).exit_code
+        == 0
+    )
     cfg_file = home_dir / "config.toml"
     cfg_file.write_text(
         cfg_file.read_text(encoding="utf-8").replace('provider = "fastembed"', 'provider = "none"'),
