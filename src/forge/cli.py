@@ -285,11 +285,11 @@ def init(
     prog = _resolve_prog_name()
     summary_lines = [
         f"[bold green]{mode_banner}[/bold green]",
-        f"Database:       {db_path}",
-        f"Config:         {cfg_path}",
-        f"Git Hook:       {hook_note}",
-        f"Git Backfill:   {import_note}",
-        "MCP Clients:    " + "\n                ".join(mcp_lines),
+        f"Database:       {rich_escape(str(db_path))}",
+        f"Config:         {rich_escape(str(cfg_path))}",
+        f"Git Hook:       {rich_escape(hook_note)}",
+        f"Git Backfill:   {rich_escape(import_note)}",
+        "MCP Clients:    " + "\n                ".join(rich_escape(line) for line in mcp_lines),
         f"Next Step:      Run `{prog} serve` and open http://127.0.0.1:{cfg.server.port}/",
     ]
     console.print(Panel.fit("\n".join(summary_lines), title="Forge Init"))
