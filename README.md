@@ -3,7 +3,7 @@
 [![CI](https://github.com/kunalmamgai/FORGE/actions/workflows/ci.yml/badge.svg)](https://github.com/kunalmamgai/FORGE/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-38BDF8)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-10B981)
-[![PyPI: forge-vault](https://img.shields.io/pypi/v/forge-vault?color=F59E0B)](https://pypi.org/project/forge-vault/)
+[![PyPI: forge-locker](https://img.shields.io/pypi/v/forge-locker?color=F59E0B)](https://pypi.org/project/forge-locker/)
 
 **Local-first, evidence-anchored engineering memory for AI coding agents over MCP — with human approval, stale-file warnings, and a zero-CLI localhost dashboard.**
 
@@ -14,7 +14,7 @@
 ## Quickstart (First Minute)
 
 ```bash
-pipx install forge-vault   # or: uv tool install forge-vault
+pipx install forge-locker   # or: uv tool install forge-locker
 cd your-repo && forge-vault init
 ```
 

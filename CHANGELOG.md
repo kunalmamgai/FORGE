@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Changed
+- **PyPI Distribution Name:** Renamed the distribution package from `forge-vault` to `forge-locker`; the CLI entrypoint remains `forge-vault`.
+
 ---
 
 ## [0.4.0] - 2026-12-31
