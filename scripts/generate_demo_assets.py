@@ -26,8 +26,11 @@ from PIL import Image, ImageDraw, ImageFont
 from typer.testing import CliRunner
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "src"))
+for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from tests.conftest import DeterministicHashEmbedder  # noqa: E402
 
 from forge.api.app import create_app  # noqa: E402
 from forge.cli import app as cli_app  # noqa: E402
@@ -313,6 +316,8 @@ def _build_synthetic_environment(root: Path) -> tuple[Path, Path, Path, str]:
             raise RuntimeError(init_res.output)
 
         svc = MemoryService(ForgeConfig(home_dir=forge_home, db_path=db_path))
+        svc.embedding_provider = DeterministicHashEmbedder()
+        svc.retriever.embedding_provider = svc.embedding_provider
 
         # Add curated memories + superseded decision + stale file commit + duplicate drafts
         old_router = svc.add_memory(
@@ -379,7 +384,8 @@ def _build_synthetic_environment(root: Path) -> tuple[Path, Path, Path, str]:
         )
         svc.stale_checker._cache.clear()
 
-        # Draft 1: Near-duplicate draft for Duplicate Flagging demo
+        # Draft 1: Near-duplicate draft for Duplicate Flagging demo (single draft so
+        # Bulk Approve + Possible Duplicate + [STALE] search card all fit in ui-drafts.png)
         svc.add_memory(
             ParsedMemoryDraft(
                 title="Stripe webhook timeout when Redis lock is contended",
@@ -392,30 +398,31 @@ def _build_synthetic_environment(root: Path) -> tuple[Path, Path, Path, str]:
             ),
             status=MemoryStatus.DRAFT.value,
         )
-        # Draft 2: Fresh unique draft to approve cleanly in bulk
-        svc.add_memory(
-            ParsedMemoryDraft(
-                title="Retry Stripe 429 rate limits with full jitter backoff",
-                raw_content=(
-                    "Added bounded exponential backoff + jitter on Stripe API 429 responses."
-                ),
-                memory_type=MemoryType.LEARNING.value,
-                project="checkout-service",
-                fix="Wrap Stripe client calls with 3-attempt full-jitter backoff.",
-                lesson=(
-                    "Use jittered retries so concurrent checkout workers do not thundering-herd."
-                ),
-                outcome=Outcome.SOLVED.value,
-                technologies=["Stripe"],
-                evidence=[parse_evidence_spec("file:lock.py", "checkout-service")],
-            ),
-            status=MemoryStatus.DRAFT.value,
-        )
 
-        # Seed realistic activity logs for Tab 2
-        svc.search("Stripe webhook timeout", caller="mcp")
-        svc.search("Redis lock retry", caller="mcp")
+        # Seed realistic activity logs for Tab 2 (most recent at top: mcp, web, cli)
         svc.search("FastAPI router", caller="cli")
+        svc.search("FastAPI typed router", caller="web")
+        svc.search("Redis lock retry", caller="mcp")
+        svc.search("Stripe webhook timeout", caller="mcp")
+
+        # Backfill vectors with DeterministicHashEmbedder so health shows 100% vector parity
+        svc.repair_index(dry_run=False)
+
+        # Create one clean synthetic backup inside fake_home/forge-backups
+        backup_res = runner.invoke(
+            cli_app,
+            [
+                "--home",
+                str(forge_home),
+                "--db",
+                str(db_path),
+                "backup",
+                "--out",
+                str(fake_home / "forge-backups"),
+            ],
+        )
+        if backup_res.exit_code != 0:
+            raise RuntimeError(backup_res.output)
 
         # Seed synthetic eval file for Tab 3 demo button
         eval_file = forge_home / "eval_questions.json"
@@ -450,18 +457,22 @@ def _build_synthetic_environment(root: Path) -> tuple[Path, Path, Path, str]:
         Path.home = orig_home  # type: ignore[method-assign]
         os.environ.pop("FORGE_EMBEDDING_PROVIDER", None)
 
-    return forge_home, db_path, repo, init_res.output
+    return forge_home, fake_home, db_path, repo, init_res.output
 
 
 def _start_uvicorn_bg(
-    forge_home: Path, db_path: Path
-) -> tuple[object, int, threading.Thread, MemoryService]:
+    forge_home: Path, fake_home: Path, db_path: Path
+) -> tuple[object, int, threading.Thread, MemoryService, object]:
     import uvicorn
 
+    orig_home = Path.home
+    Path.home = classmethod(lambda cls: fake_home)  # type: ignore[method-assign]
     os.environ["FORGE_EMBEDDING_PROVIDER"] = "none"
     cfg = ForgeConfig(home_dir=forge_home, db_path=db_path)
     cfg.embedding.provider = "none"
     svc = MemoryService(cfg)
+    svc.embedding_provider = DeterministicHashEmbedder()
+    svc.retriever.embedding_provider = svc.embedding_provider
     app = create_app(service=svc)
 
     port = _free_port()
@@ -474,12 +485,13 @@ def _start_uvicorn_bg(
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
                 if r.status == 200:
-                    return server, port, th, svc
+                    return server, port, th, svc, orig_home
         except Exception:
             time.sleep(0.25)
     server.should_exit = True
     th.join(timeout=5)
     svc.db.engine.dispose()
+    Path.home = orig_home  # type: ignore[method-assign]
     raise RuntimeError("Demo Uvicorn server failed to boot")
 
 
@@ -497,7 +509,7 @@ def main() -> None:
         frames_dir = tmp_dir / "frames"
         frames_dir.mkdir()
 
-        forge_home, db_path, repo, init_out = _build_synthetic_environment(tmp_dir)
+        forge_home, fake_home, db_path, repo, init_out = _build_synthetic_environment(tmp_dir)
 
         # Build clean concise terminal frames for init + search
         init_lines: list[tuple[str, str]] = []
@@ -549,7 +561,9 @@ def main() -> None:
         )
 
         # Boot localhost server & headless browser
-        server, srv_port, server_th, server_svc = _start_uvicorn_bg(forge_home, db_path)
+        server, srv_port, server_th, server_svc, orig_home = _start_uvicorn_bg(
+            forge_home, fake_home, db_path
+        )
         cdp_port = _free_port()
         chrome_profile = tmp_dir / "chrome_profile"
         chrome_proc = subprocess.Popen(
@@ -593,13 +607,17 @@ def main() -> None:
             })
             time.sleep(1.5)
 
-            def _snap(name: str) -> Image.Image:
+            def _snap(name: str, export_path: Path | None = None) -> Image.Image:
                 res = cdp.call("Page.captureScreenshot", {"format": "png"})
                 raw = base64.b64decode(res["data"])
                 p = frames_dir / f"{name}.png"
                 p.write_bytes(raw)
+                if export_path is not None:
+                    export_path.write_bytes(raw)
                 with Image.open(p) as im:
                     return im.convert("RGB")
+
+            assets_dir = _REPO_ROOT / "docs" / "assets"
 
             # Scene 3a: Drafts & Memories showing Duplicate callout
             timeline.append((_snap("tab1_drafts"), 2.8))
@@ -623,8 +641,11 @@ def main() -> None:
                 })()
             """})
             time.sleep(0.9)
-            cdp.call("Runtime.evaluate", {"expression": "window.scrollTo(0, 480);"})
+            cdp.call("Runtime.evaluate", {"expression": "window.scrollTo(0, 140);"})
             time.sleep(0.4)
+            _snap("tab1_drafts_stale", assets_dir / "ui-drafts.png")
+            cdp.call("Runtime.evaluate", {"expression": "window.scrollTo(0, 520);"})
+            time.sleep(0.3)
             timeline.append((_snap("tab1_stale_search"), 3.2))
 
             # Scene 4: Tab 2 AI Activity Feed
@@ -635,7 +656,7 @@ def main() -> None:
                 })()
             """})
             time.sleep(0.9)
-            timeline.append((_snap("tab2_activity"), 3.2))
+            timeline.append((_snap("tab2_activity", assets_dir / "ui-activity.png"), 3.2))
 
             # Scene 5: Tab 3 Vault Health & Run Retrieval Eval
             cdp.call("Runtime.evaluate", {"expression": """
@@ -650,7 +671,48 @@ def main() -> None:
                 })()
             """})
             time.sleep(1.2)
-            timeline.append((_snap("tab3_health_eval"), 3.8))
+            cdp.call("Runtime.evaluate", {"expression": """
+                (() => {
+                  const t = document.getElementById('toast');
+                  if (t) { t.style.display = 'none'; }
+                })()
+            """})
+            time.sleep(0.2)
+            timeline.append((_snap("tab3_health_eval", assets_dir / "ui-health.png"), 3.8))
+
+            # Scene 6: Tab 4 Repos, Hooks & Entities screenshot (mask local user paths)
+            cdp.call("Runtime.evaluate", {"expression": """
+                (() => {
+                  window.scrollTo(0, 0);
+                  document.querySelector('[data-tab="ops"]').click();
+                })()
+            """})
+            time.sleep(1.1)
+            repo_js = json.dumps(str(repo))
+            exe_win_js = json.dumps(str(_REPO_ROOT / ".venv" / "Scripts" / "forge-vault.exe"))
+            exe_posix_js = json.dumps(
+                f"{_REPO_ROOT.as_posix()}/.venv/Scripts/forge-vault.exe"
+            )
+            forge_win_js = json.dumps(str(forge_home))
+            forge_posix_js = json.dumps(forge_home.as_posix())
+            cdp.call("Runtime.evaluate", {"expression": f"""
+                (() => {{
+                  const inp = document.getElementById('hook-repo-input');
+                  if (inp) inp.placeholder = 'Local git repo path (e.g. ~/projects/checkout)';
+                  const tb = document.getElementById('hooks-table');
+                  if (tb) {{
+                    let html = tb.innerHTML;
+                    html = html.split({repo_js}).join('~/projects/checkout-service');
+                    html = html.split({exe_win_js}).join('forge-vault');
+                    html = html.split({exe_posix_js}).join('forge-vault');
+                    html = html.split({forge_win_js}).join('~/.forge');
+                    html = html.split({forge_posix_js}).join('~/.forge');
+                    tb.innerHTML = html;
+                  }}
+                }})()
+            """})
+            time.sleep(0.2)
+            _snap("tab4_hooks", assets_dir / "ui-hooks.png")
         finally:
             if cdp is not None:
                 cdp.close()
@@ -659,6 +721,7 @@ def main() -> None:
             server.should_exit = True
             server_th.join(timeout=5)
             server_svc.db.engine.dispose()
+            Path.home = orig_home  # type: ignore[method-assign]
             gc.collect()
             os.environ.pop("FORGE_EMBEDDING_PROVIDER", None)
 

@@ -1,71 +1,187 @@
+<div align="center">
+
 # Forge
 
+**Local-first, evidence-anchored engineering memory for AI coding agents over MCP.**
+
+*Git tracks what changed. Forge remembers why—and flags when your context goes stale.*
+
 [![CI](https://github.com/kunalmamgai/FORGE/actions/workflows/ci.yml/badge.svg)](https://github.com/kunalmamgai/FORGE/actions/workflows/ci.yml)
+[![PyPI: forge-locker](https://img.shields.io/pypi/v/forge-locker?color=F59E0B)](https://pypi.org/project/forge-locker/)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-38BDF8)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-10B981)
-[![PyPI: forge-locker](https://img.shields.io/pypi/v/forge-locker?color=F59E0B)](https://pypi.org/project/forge-locker/)
 
-**Local-first, evidence-anchored engineering memory for AI coding agents over MCP — with human approval, stale-file warnings, and a zero-CLI localhost dashboard.**
+[Quickstart](#quickstart) · [Dashboard](#visual-tour) · [How It Works](#architecture) · [CLI & MCP](#cli--mcp-reference) · [Contributing](#contributing)
 
-![Forge init, stale detection, and localhost dashboard demo](docs/assets/demo.gif)
+<br />
+
+<img src="docs/assets/demo.gif" alt="Forge init, stale detection, and localhost dashboard demo" width="820" />
+
+</div>
 
 ---
 
-## Quickstart (First Minute)
+## Quickstart
 
 ```bash
 pipx install forge-locker   # or: uv tool install forge-locker
 cd your-repo && forge-vault init
 ```
 
-Running `forge-vault init` immediately:
-1. **Wires installed MCP clients** (Antigravity, Cursor, Claude Code) safely after creating timestamped `.bak` backups.
-2. **Installs a detached Git `post-commit` hook**, registers the repo path in `~/.forge/repos.json`, and imports the last 25 non-noise commits explicitly labeled as low-weight auto-imports (`0.60x`).
-3. **Runs a live sample search** on your newly indexed repository so you see relevant context right away.
+`forge-vault init` wires detected MCP clients (with `.bak` backups), installs a detached Git `post-commit` hook, registers the clone in `~/.forge/repos.json`, imports the last 25 non-noise commits (labeled `0.60x` low weight), and runs a sample search.
 
-Then open the local dashboard:
+Open the offline dashboard:
 
 ```bash
-forge-vault serve          # open http://127.0.0.1:8765/
+forge-vault serve           # http://127.0.0.1:8765/
 ```
 
-Optional background startup at login: `forge-vault autostart install` (Windows hidden Startup `.vbs` or POSIX systemd/LaunchAgent).
+Optional login autostart: `forge-vault autostart install` (Windows hidden Startup `.vbs` or POSIX systemd / LaunchAgent).
+
+<details>
+<summary>Manual MCP configuration (Antigravity, Cursor, Claude Code, Claude Desktop)</summary>
+
+Add a `forge` entry to your client's MCP JSON configuration:
+
+- **Antigravity** (`~/.gemini/config/mcp_config.json` or `~/.gemini/antigravity/mcp_config.json`)
+- **Cursor** (`~/.cursor/mcp.json`)
+- **Claude Code** (`~/.claude.json`)
+- **Claude Desktop** (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "forge": {
+      "command": "forge-vault",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+If `forge-vault` is not on your GUI app's `PATH`, pass the full executable path (e.g. `~/.local/bin/forge-vault` or `C:\Users\<you>\.local\bin\forge-vault.exe`).
+
+</details>
 
 ---
 
-## How Forge Differs
+## Visual Tour
 
-| Capability | Forge (`forge-vault`) | Native IDE Memory (Cursor / Claude Code) | Cloud Agent Memory (Mem0 / Zep) | Static Docs / ADRs |
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/ui-drafts.png" alt="Drafts Queue, Bulk Approve, Possible Duplicate, and Stale Badge" /><br />
+      <sub><strong>Tab 1 · Drafts &amp; Memories:</strong> Bulk Approve bar, duplicate detection, and <code>[STALE]</code> warnings</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/ui-activity.png" alt="AI Activity Feed showing MCP, Web, and CLI searches" /><br />
+      <sub><strong>Tab 2 · AI Activity Feed:</strong> Recall telemetry by caller (<code>mcp</code>, <code>web</code>, <code>cli</code>) and retrieved pills</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/ui-health.png" alt="Vault Health metrics and Hybrid vs FTS5-Only Eval" /><br />
+      <sub><strong>Tab 3 · Vault Health &amp; Eval:</strong> Vector parity (<code>6/6</code>), backups, and Hybrid vs. FTS5-Only eval</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/ui-hooks.png" alt="Git Hook Manager and Entity Hygiene" /><br />
+      <sub><strong>Tab 4 · Repos, Hooks &amp; Entities:</strong> Detached Git hook status and duplicate entity merging</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Git["Git post-commit / backfill"] --> Redact["SecretRedactor.redact()"]
+    MCP["MCP propose_memory / CLI add"] --> Redact
+    Redact --> Gate{"Human Approval Gate"}
+    Gate -->|"status = draft"| Drafts["Drafts Queue + Duplicate Check"]
+    Drafts -->|"confirm / bulk approve"| DB["SQLite Schema v4 (forge.db)"]
+    Gate -->|"CLI add / git ingest"| DB
+    DB --> FTS["memories_fts (FTS5 BM25)"]
+    DB --> Vec["memories_vec (sqlite-vec)"]
+    Repos["~/.forge/repos.json"] --> Stale["StaleCheckService (2s git / 30s TTL)"]
+    FTS --> Rank["Hybrid Ranker (rrf_k=25 + weights)"]
+    Vec --> Rank
+    Stale --> Rank
+    Rank --> Out["MCP Tools / CLI / Dashboard (127.0.0.1:8765)"]
+```
+
+### Where Data Lives
+
+| Path | Purpose |
+| :--- | :--- |
+| `~/.forge/forge.db` | SQLite Schema v4 vault, `memories_fts` FTS5 index, `memories_vec` vectors, and `search_logs` (`-wal`/`-shm` alongside) |
+| `~/.forge/repos.json` | Local repository root paths used by `StaleCheckService` (keeps `file:///` paths out of `forge.db`) |
+| `~/.forge/config.toml` | Embedding/LLM provider, ranking weights, redaction allowlist, entity aliases, and server port |
+| `~/.forge/hook.log` | Detached `post-commit` worker error log, automatically capped at 1 MB |
+| `~/forge-backups/` | WAL-safe SQLite snapshots and Markdown exports written by `forge-vault backup` |
+
+> **Offline & Model Download Note:** Default hybrid search downloads `BAAI/bge-small-en-v1.5` (`~130 MB`) once into local cache for offline ONNX inference. Set `FORGE_EMBEDDING_PROVIDER=none` to run 100% air-gapped in FTS5-only mode with zero downloads. See [`PRIVACY.md`](PRIVACY.md) and [`SECURITY.md`](SECURITY.md) for redaction scope and limits.
+
+---
+
+## CLI & MCP Reference
+
+<details>
+<summary><strong>CLI Commands (<code>forge-vault</code>)</strong></summary>
+
+| Command | Description |
+| :--- | :--- |
+| `init` | Configure MCP clients (`.bak` backups), install detached hook, register repo, import commits, run sample search |
+| `add` / `show` / `edit` / `delete` | Capture, inspect, `$EDITOR`-edit, or archive/delete engineering memories |
+| `link` / `unlink` | Create or remove `supersedes`, `relates_to`, or `caused_by` edges between memories |
+| `search` / `ask` | Hybrid FTS5 + `sqlite-vec` search (`--explain`) and optional grounded synthesis |
+| `timeline` / `skills` | View chronological project history or technology usage and failure rates |
+| `drafts` / `confirm` / `reject` | List, approve, or reject pending AI-proposed drafts with duplicate hints |
+| `reindex` / `repair` | Rebuild or repair `memory_embeddings` and `memories_vec` parity (`--dry-run`) |
+| `activity` / `stats` / `eval` | Inspect `search_logs` by caller, view vault metrics, or run `eval_questions.json` |
+| `backup` / `export` | Create WAL-safe SQLite snapshots + Markdown exports, or export Markdown/JSON |
+| `serve` / `mcp` | Start the `127.0.0.1:8765` dashboard or `stdio` MCP server |
+| `hook install \| uninstall \| run` | Manage non-blocking `.git/hooks/post-commit` ingestion |
+| `entity merge` | Merge duplicate graph entities into a canonical tag |
+| `autostart install \| uninstall \| status` | Manage background login startup (`forge-serve.vbs` on Windows / systemd / LaunchAgent) |
+
+</details>
+
+<details>
+<summary><strong>MCP Tools (<code>forge-vault mcp</code>)</strong></summary>
+
+| Tool | Access | Description |
+| :--- | :--- | :--- |
+| `search_memories` | Read-only | Hybrid search restricted to `status="approved"` and `visibility="shareable"`, including `[STALE]` warnings |
+| `get_memory` | Read-only | Fetch full reflection, evidence artifacts, entities, and staleness for one shareable memory ID |
+| `get_project_timeline` | Read-only | Retrieve chronological approved memories for a project |
+| `get_skill_profile` | Read-only | Inspect technology/skill usage counts, failure rates, and evidence |
+| `find_related_failures` | Read-only | Retrieve past bugs, failed approaches, and lessons learned for a topic |
+| `propose_memory` | Draft-only | Propose a `status="draft"` memory with pre-persistence redaction, `content_hash` dedup, and duplicate hints |
+
+</details>
+
+---
+
+## Honest Comparison & Benchmarks
+
+| Capability | Forge (`forge-locker`) | Native IDE Memory (Cursor / Claude) | Plain-Text / JSONL Local MCP Peers | Cloud Agent Memory (Mem0 / Zep) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Local-first / Offline** | Full SQLite + FTS5 + local ONNX/sqlite-vec | IDE-coupled, varies by vendor | Hosted cloud APIs by default | Local files |
-| **Git & File Provenance** | Linked commit SHAs, file paths, PR refs | Unanchored prose notes | Mostly chat turns | Manual links only |
-| **Stale File Warnings** | `[STALE]` flagged when linked files change/delete | None | None | Manual review only |
-| **`supersedes` Demotion** | Old decisions stay auditable at `0.50x` score | Manual deletion/overwrite | Rarely structured | Manual deprecation banners |
-| **Cross-IDE MCP** | One vault shared across Antigravity, Cursor, Claude | Siloed per IDE | Cloud sync required | Read via context paste |
-| **Human Approval Gate** | AI writes only `draft`; human curates before MCP read | Auto-saved or prompt rules | Auto-extracted | PR review |
+| **Hybrid Local Search** | SQLite `FTS5` + `sqlite-vec` ONNX | Keyword / prompt rules | Substring or grep-style scan | Hosted vector APIs |
+| **Human Approval Gate** | `propose_memory` → `draft` + bulk review | Auto-saved rules | Immediate append | Auto-extracted |
+| **Stale File Warnings** | `[STALE]` via `~/.forge/repos.json` | None | None | None |
+| **`supersedes` Demotion** | `0.50x` score multiplier, auditable | Manual edits | Manual edits | Rare |
+| **Caller Telemetry & Eval** | `search_logs` (`mcp`/`web`/`cli`) + `eval` | None | None | Cloud dashboard |
 
----
-
-## Key Features
-
-- **Calibrated Hybrid Retrieval:** Combines SQLite `FTS5` BM25 and local `sqlite-vec` cosine search (`BAAI/bge-small-en-v1.5`) using `rrf_k = 25`, exact commit SHA/filename boosts, and calibrated type weights (`decision: 1.15x`, `bug: 1.15x`, `learning: 1.12x`, `commit: 0.60x`).
-- **Stale Artifact Detection (`[STALE]`):** Resolves `file:` artifacts against local clones in `~/.forge/repos.json` (`2s` git timeout, `30s` TTL cache) so deleted or recently modified files surface amber `[STALE]` warnings in CLI search, MCP responses, and the dashboard—or can be marked **Still Valid**.
-- **Bulk Draft Review & Near-Duplicate Flagging:** Pending drafts proposed by AI agents via `propose_memory` are checked against approved memories using vector similarity (`>= 0.88`), title token overlap (`>= 0.75`), and shared commit SHAs, then approved or rejected in batch on Tab 1.
-- **Zero-CLI Localhost Dashboard & Recall Telemetry:** Four offline dark-theme tabs (`Drafts & Memories`, `AI Activity Feed`, `Vault Health & Eval`, `Repos, Hooks & Entities`) let you curate drafts, inspect every MCP/Web/CLI query (`search_logs`), run backups/index repairs/evals, and merge duplicate entity tags.
-- **`supersedes` Retirement:** Link a newer architectural decision as `supersedes` an older record so retired stacks stay traceable while ranking behind current decisions (`0.50x`).
-
----
-
-## Verified Retrieval Baseline (`v0.3.0`)
-
-Measured on an `n = 1` internal 20-query dogfooding benchmark (`eval_questions.json`) spanning exact SHAs/filenames, bug fixes, architectural decisions, operational pipelines, and superseded-stack queries:
+**Internal Benchmark (`v0.3.0`, `n = 1`, 20-query private dogfooding set):**
 
 | Mode | Hit@1 | Hit@5 | MRR | p50 Latency |
 | :--- | :---: | :---: | :---: | :---: |
-| **Hybrid (FTS5 + `sqlite-vec`, default)** | **90.0%** | **100.0%** | **0.950** | **69.3 ms** |
-| FTS5-Only (`FORGE_EMBEDDING_PROVIDER=none`) | 85.0% | 100.0% | 0.917 | — |
+| **Hybrid (FTS5 + `sqlite-vec`, default)** | **90.0%** (18/20) | **100.0%** | **0.950** | **69.3 ms** |
+| FTS5-Only (`FORGE_EMBEDDING_PROVIDER=none`) | 85.0% (17/20) | 100.0% | 0.917 | — |
 
-Run your own private benchmark directly on your vault (never pollutes `search_logs`):
+Run the evaluation harness against your own vault without touching `search_logs`:
 
 ```bash
 forge-vault eval path/to/eval_questions.json
@@ -73,23 +189,28 @@ forge-vault eval path/to/eval_questions.json
 
 ---
 
-## Privacy, Storage & Trust Model
+## Contributing
 
-- **Where your data lives:** `~/.forge/forge.db` (vault, FTS5, vectors, search activity), `~/.forge/repos.json` (local clone paths for stale checks), `~/.forge/config.toml`, `~/.forge/hook.log` (1 MB cap), and `~/forge-backups/` (WAL-safe SQLite snapshots + Markdown exports).
-- **One-time model download vs. 100% air-gapped mode:** Default hybrid embeddings download `BAAI/bge-small-en-v1.5` (`~130 MB`) once into local cache for offline ONNX inference; set `FORGE_EMBEDDING_PROVIDER=none` to run strictly offline with zero downloads in FTS5 mode.
-- **Local security boundaries:** Binds strictly to `127.0.0.1` (no wildcard CORS), enforces loopback `Origin`/`Referer` + `application/json` checks on all dashboard mutations, sanitizes remote git URLs (blocking `file:///` leaks), and restricts MCP reads to `status="approved"` and `visibility="shareable"`.
-- **Honest redaction caveat:** Deterministic `SecretRedactor` masks common keys, JWTs, PEM blocks, credentials, and high-entropy tokens before persistence, **but regex/entropy checks can miss custom, unstructured, or novel secrets**—treat `~/.forge/forge.db` as sensitive local data.
+### Codebase Map
 
-See [`PRIVACY.md`](PRIVACY.md) for the complete trust specification.
+| Path | Ownership |
+| :--- | :--- |
+| [`src/forge/cli.py`](src/forge/cli.py) | Typer + Rich CLI commands (`init`, `search`, `serve`, `repair`, `eval`, `autostart`) |
+| [`src/forge/retrieval/`](src/forge/retrieval/) | `HybridRetriever` (`rrf_k=25`, cosine floor `0.35`, exact boost `1.5`), `eval.py` |
+| [`src/forge/services/`](src/forge/services/) | `MemoryService`, `StaleCheckService`, `RepoRegistry`, `mcp_wiring.py`, `autostart.py` |
+| [`src/forge/ingest/`](src/forge/ingest/) | `SecretRedactor`, `git_ingest.py`, detached `hooks.py`, Markdown/JSON import/export |
+| [`src/forge/mcp_server/`](src/forge/mcp_server/) | `MCPServer` (`stdio`) read tools and draft-only `propose_memory` |
+| [`src/forge/api/`](src/forge/api/) | Loopback FastAPI server (`app.py`) and zero-CDN dashboard (`static/index.html`) |
+| [`tests/`](tests/) | 100% offline pytest suite (`FORGE_EMBEDDING_PROVIDER=none` + `DeterministicHashEmbedder`) |
 
----
+### Local Development Setup
 
-## Documentation & Community
+```bash
+git clone https://github.com/kunalmamgai/FORGE.git && cd FORGE
+pip install -e ".[dev]"
+FORGE_EMBEDDING_PROVIDER=none pytest -v
+```
 
-- [`docs/01-overview-and-concepts.md`](docs/01-overview-and-concepts.md) — Core concepts, memory types, visibility, and provenance
-- [`docs/02-quickstart-and-config.md`](docs/02-quickstart-and-config.md) — Installation, configuration, and embedding/LLM options
-- [`docs/03-workflows-cli-and-hooks.md`](docs/03-workflows-cli-and-hooks.md) — CLI workflows, detached git hooks, backups, and index repair
-- [`docs/04-mcp-and-api-reference.md`](docs/04-mcp-and-api-reference.md) — MCP tools, HTTP dashboard endpoints, and schemas
-- [`docs/05-architecture-and-extending.md`](docs/05-architecture-and-extending.md) — Storage internals, ranking math, and extension points
-- [`docs/06-troubleshooting.md`](docs/06-troubleshooting.md) — Diagnostics, FTS5/vector repair, and Windows troubleshooting
-- [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`LICENSE`](LICENSE) (Apache-2.0)
+- Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for SQLite Schema v4 and ranking invariants.
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), [`PRIVACY.md`](PRIVACY.md), and [`llms.txt`](llms.txt).
+- Browse [`good first issue`](https://github.com/kunalmamgai/FORGE/labels/good%20first%20issue) · [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE) (Apache-2.0).

@@ -1,0 +1,38 @@
+# Forge (`forge-locker` / `forge-vault`)
+
+> Local-first, evidence-anchored engineering memory for AI coding agents over MCP — with SQLite FTS5 + `sqlite-vec` hybrid retrieval, a human-gated Drafts Queue, `[STALE]` file tracking, `supersedes` demotion, and a zero-CLI localhost dashboard.
+
+- **Package (PyPI):** `forge-locker` (`v0.4.1`)
+- **CLI Entrypoint:** `forge-vault`
+- **License:** Apache-2.0
+- **Python:** 3.11+
+
+## Primary Commands
+
+- `forge-vault init [--repo PATH] [--import-commits 25]` — Configure MCP clients (`.bak` backups), install detached git `post-commit` hook, register repo in `~/.forge/repos.json`, import commits, run sample search.
+- `forge-vault add` / `show` / `edit` / `delete` / `link` / `unlink` — Manage memories and `supersedes` / `relates_to` edges.
+- `forge-vault search "<query>" [--explain]` — Hybrid FTS5 + `sqlite-vec` search with `[STALE]` badges.
+- `forge-vault drafts` / `confirm <id>` / `reject <id>` — Review pending AI/draft memories.
+- `forge-vault serve [--host 127.0.0.1] [--port 8765]` — Start 4-tab localhost web dashboard (`http://127.0.0.1:8765/`).
+- `forge-vault mcp` — Start `stdio` MCP server (`search_memories`, `get_memory`, `get_project_timeline`, `get_skill_profile`, `find_related_failures`, `propose_memory`).
+- `forge-vault repair [--dry-run]` / `backup --out PATH` / `activity` / `eval <json>` / `autostart install|status|uninstall`
+
+## Codebase Map
+
+- `src/forge/cli.py` — Typer + Rich CLI commands
+- `src/forge/config.py` — Pydantic config (`~/.forge/config.toml`), ranking defaults (`rrf_k=25`, `min_vector_similarity=0.35`, `exact_match_boost=1.5`, `superseded_multiplier=0.5`, `type_multipliers`)
+- `src/forge/db/` — SQLModel schema (`models.py`), SQLite + FTS5 + `sqlite-vec` manager & Schema v4 migrations (`database.py`)
+- `src/forge/ingest/` — `SecretRedactor` (`redactor.py`), git ingestion (`git_ingest.py`), detached `post-commit` hooks (`hooks.py`), Markdown/JSON import/export
+- `src/forge/retrieval/` — `HybridRetriever` (`search.py`), embeddings (`embeddings.py`), `eval.py`
+- `src/forge/services/` — `MemoryService` (`memory_service.py`), `StaleCheckService` (`staleness.py`), `RepoRegistry` (`repo_registry.py`), `mcp_wiring.py`, `autostart.py`
+- `src/forge/mcp_server/server.py` — `MCPServer` (`stdio`) read tools + `propose_memory`
+- `src/forge/api/` — FastAPI loopback server (`app.py`) + offline dark UI (`static/index.html`)
+- `tests/` — Offline pytest suite (`FORGE_EMBEDDING_PROVIDER=none`)
+
+## Core Development Invariants
+
+- Target Python 3.11 syntax (no backslashes in f-string `{...}` expressions).
+- Always keep `PRAGMA foreign_keys = ON;` on SQLAlchemy and raw SQLite connections.
+- Commit and close SQLAlchemy write sessions (`expire_on_commit=False`) **before** any `raw_connection()` writes to `memories_fts`, `memories_vec`, or `forge_meta`.
+- Run `SecretRedactor.redact()` before writing text to SQLite; never index `status="draft"` or soft-deleted rows.
+- Keep `pytest` 100% offline (never trigger HuggingFace downloads in tests); run `ruff check src tests scripts` and `pytest -v` after edits.
