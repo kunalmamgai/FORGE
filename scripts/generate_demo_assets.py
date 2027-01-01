@@ -117,33 +117,33 @@ def _render_terminal_frame(
         cy = pad + 24
         draw.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill=color)
 
-    bold = _load_bold_font(16)
-    mono = _load_mono_font(15)
-    small = _load_mono_font(13)
+    bold = _load_bold_font(20)
+    mono = _load_mono_font(19)
+    small = _load_mono_font(15)
 
-    draw.text((pad + 96, pad + 15), title, fill="#F1F5F9", font=bold)
+    draw.text((pad + 96, pad + 13), title, fill="#F1F5F9", font=bold)
     # Right step pill
-    bw = len(badge_text) * 8 + 24
+    bw = len(badge_text) * 10 + 26
     draw.rounded_rectangle(
-        [width - pad - bw - 16, pad + 11, width - pad - 16, pad + 37],
+        [width - pad - bw - 16, pad + 10, width - pad - 16, pad + 38],
         radius=12,
         fill="#2A2112",
         outline="#F59E0B",
         width=1,
     )
-    draw.text((width - pad - bw - 4, pad + 17), badge_text, fill="#F59E0B", font=small)
+    draw.text((width - pad - bw - 3, pad + 15), badge_text, fill="#F59E0B", font=small)
 
     # Command prompt
-    y = pad + 72
+    y = pad + 78
     draw.text((pad + 26, y), "$", fill="#F59E0B", font=bold)
-    draw.text((pad + 48, y), command, fill="#38BDF8", font=bold)
-    y += 38
+    draw.text((pad + 50, y), command, fill="#38BDF8", font=bold)
+    y += 46
 
     for text, color in lines:
-        if y > height - pad - 28:
+        if y > height - pad - 34:
             break
         draw.text((pad + 26, y), text, fill=color, font=mono)
-        y += 23
+        y += 30
     return img
 
 
@@ -511,53 +511,52 @@ def main() -> None:
 
         forge_home, fake_home, db_path, repo, init_out = _build_synthetic_environment(tmp_dir)
 
-        # Build clean concise terminal frames for init + search
-        init_lines: list[tuple[str, str]] = []
-        for raw_ln in init_out.splitlines():
-            clean = raw_ln.strip()
-            if not clean:
-                continue
-            clean = clean.replace(str(repo), "~/projects/checkout-service")
-            clean = clean.replace(str(forge_home), "~/.forge")
-            clean = clean.replace(str(tmp_dir / "user_home"), "~")
-            color = "#10B981" if ("configured" in clean or "Initial" in clean) else (
-                "#F59E0B" if "0.60x" in clean or "backup" in clean else "#E2E8F0"
-            )
-            init_lines.append((clean[:108], color))
-
-        f0 = _render_terminal_frame(
-            title="forge-vault — Zero-Config Onboarding",
-            command="cd checkout-service && forge-vault init",
-            lines=init_lines[:22],
-            badge_text="1 / 4  INIT & DEMO",
-        )
-        f1 = _render_terminal_frame(
-            title="forge-vault — Stale Warnings & Ranked Search",
-            command='forge-vault search "Stripe webhook"',
+        # Build large readable terminal cards matching:
+        # 1. Capture -> 2. Approve -> 3. Agent Recalls It -> 4. Stale Warning
+        _ = init_out
+        f_capture = _render_terminal_frame(
+            title="Forge — Step 1: Capture Fix as Draft",
+            command='MCP propose_memory("Stripe webhook timeout on Redis lock")',
             lines=[
-                ("ID            Date        Type      Project           Score", "#94A3B8"),
-                ("─" * 78, "#252E42"),
-                ("9d4e21a0f8c1  2026-12-31  bug       checkout-service  2.391", "#38BDF8"),
+                ("status:      draft (unindexed until human approval)", "#F59E0B"),
+                ("memory_id:   9d4e21a0f8c1", "#38BDF8"),
+                ("type:        bug   |   project: checkout-service", "#E2E8F0"),
+                ("fix:         Verify HMAC signature before acquiring Redis lock", "#10B981"),
+                ("evidence:    commit:checkout-service@7c2a91b, file:webhook.py", "#94A3B8"),
+                ("redactor:    checked pre-persistence (0 secret leaks)", "#94A3B8"),
+                ("", "#E2E8F0"),
+                ("Next: Review & approve in http://127.0.0.1:8765/", "#CBD5E1"),
+            ],
+            badge_text="1 / 4  CAPTURE",
+        )
+        f_recall = _render_terminal_frame(
+            title="Forge — Step 3: Agent Recalls Approved Fix",
+            command='MCP search_memories("Stripe webhook timeout")',
+            lines=[
+                ("count: 1 approved shareable memory (32.8 ms)", "#10B981"),
+                ("", "#E2E8F0"),
+                ("9d4e21a0f8c1   bug   score=2.075   status=approved", "#38BDF8"),
+                ("  title:    Stripe webhook timeout when Redis lock contended", "#F1F5F9"),
+                ("  fix:      Verify HMAC Stripe signature before acquiring lock", "#10B981"),
+                ("  lesson:   Never hold locks while parsing untrusted payloads", "#CBD5E1"),
+                ("  evidence: file:webhook.py, commit:checkout-service@7c2a91b", "#94A3B8"),
+            ],
+            badge_text="3 / 4  AGENT RECALLS",
+        )
+        f_stale = _render_terminal_frame(
+            title="Forge — Step 4: Stale Warning After File Changes",
+            command='git commit -m "chore: update webhook.py" && forge-vault search "Stripe"',
+            lines=[
+                ("ID            Type  Project           Score", "#94A3B8"),
+                ("─" * 58, "#252E42"),
+                ("9d4e21a0f8c1  bug   checkout-service  2.075", "#38BDF8"),
                 ("  Stripe webhook timeout when Redis lock contended", "#F1F5F9"),
                 ("  [STALE] webhook.py modified 1 commit after this memory", "#F59E0B"),
-                (
-                    "  Lesson: Never hold distributed locks while parsing untrusted payloads.",
-                    "#94A3B8",
-                ),
-                ("  Evidence: commit:checkout-service@7c2a91b, file:webhook.py", "#94A3B8"),
+                ("  Fix: Verify HMAC Stripe signature before acquiring lock", "#10B981"),
                 ("", "#E2E8F0"),
-                ("4b1f88e30c02  2026-12-31  decision  checkout-service  2.214", "#38BDF8"),
-                ("  Adopt FastAPI typed router for Stripe webhook handling", "#F1F5F9"),
-                ("  Lesson: Keep webhook validation pure before acquiring Redis locks.", "#94A3B8"),
-                ("", "#E2E8F0"),
-                ("a77c04d19e10  2026-12-31  commit    checkout-service  1.104", "#38BDF8"),
-                (
-                    "  feat: verify Stripe webhook signatures before queuing "
-                    "(Auto-imported 0.60x)",
-                    "#CBD5E1",
-                ),
+                ("a77c04d19e10  commit  checkout-service  0.60x weight", "#94A3B8"),
             ],
-            badge_text="2 / 4  STALE & RANKING",
+            badge_text="4 / 4  STALE WARNING",
         )
 
         # Boot localhost server & headless browser
@@ -580,7 +579,7 @@ def main() -> None:
             stderr=subprocess.DEVNULL,
         )
 
-        timeline: list[tuple[Image.Image, float]] = [(f0, 4.0), (f1, 4.0)]
+        timeline: list[tuple[Image.Image, float]] = [(f_capture, 5.0)]
         cdp: _SimpleCdpClient | None = None
         try:
             ws_url = None
@@ -619,10 +618,11 @@ def main() -> None:
 
             assets_dir = _REPO_ROOT / "docs" / "assets"
 
-            # Scene 3a: Drafts & Memories showing Duplicate callout
-            timeline.append((_snap("tab1_drafts"), 2.8))
+            # Scene 2a: Drafts Queue before approval (Beat 2 frame 1)
+            snap_drafts_queue = _snap("tab1_drafts")
+            timeline.append((snap_drafts_queue, 3.0))
 
-            # Scene 3b: Select drafts -> sticky Bulk Approve bar
+            # Select drafts + run Search so ui-drafts.png captures Bulk + Dup + [STALE]
             cdp.call("Runtime.evaluate", {"expression": """
                 (() => {
                   const all = document.getElementById('draft-select-all');
@@ -630,9 +630,7 @@ def main() -> None:
                 })()
             """})
             time.sleep(0.5)
-            timeline.append((_snap("tab1_bulk_selected"), 2.4))
 
-            # Scene 3c: Showcase Search Results with [STALE] + 0.60x + Superseded
             cdp.call("Runtime.evaluate", {"expression": """
                 (() => {
                   const q = document.getElementById('q-input');
@@ -646,9 +644,9 @@ def main() -> None:
             _snap("tab1_drafts_stale", assets_dir / "ui-drafts.png")
             cdp.call("Runtime.evaluate", {"expression": "window.scrollTo(0, 520);"})
             time.sleep(0.3)
-            timeline.append((_snap("tab1_stale_search"), 3.2))
+            snap_stale_ui = _snap("tab1_stale_search")
 
-            # Scene 4: Tab 2 AI Activity Feed
+            # Scene 3: Tab 2 AI Activity Feed (Beat 3 frame 2)
             cdp.call("Runtime.evaluate", {"expression": """
                 (() => {
                   window.scrollTo(0, 0);
@@ -656,9 +654,9 @@ def main() -> None:
                 })()
             """})
             time.sleep(0.9)
-            timeline.append((_snap("tab2_activity", assets_dir / "ui-activity.png"), 3.2))
+            snap_activity_ui = _snap("tab2_activity", assets_dir / "ui-activity.png")
 
-            # Scene 5: Tab 3 Vault Health & Run Retrieval Eval
+            # Scene 4: Tab 3 Vault Health & Run Retrieval Eval (static PNG)
             cdp.call("Runtime.evaluate", {"expression": """
                 (() => {
                   document.querySelector('[data-tab="health"]').click();
@@ -678,9 +676,9 @@ def main() -> None:
                 })()
             """})
             time.sleep(0.2)
-            timeline.append((_snap("tab3_health_eval", assets_dir / "ui-health.png"), 3.8))
+            _snap("tab3_health_eval", assets_dir / "ui-health.png")
 
-            # Scene 6: Tab 4 Repos, Hooks & Entities screenshot (mask local user paths)
+            # Scene 5: Tab 4 Repos, Hooks & Entities screenshot (mask local user paths)
             cdp.call("Runtime.evaluate", {"expression": """
                 (() => {
                   window.scrollTo(0, 0);
@@ -713,11 +711,45 @@ def main() -> None:
             """})
             time.sleep(0.2)
             _snap("tab4_hooks", assets_dir / "ui-hooks.png")
+
+            # Beat 2 frame 2: Click Bulk Approve on Tab 1 so GIF shows Draft -> Approved transition
+            cdp.call("Runtime.evaluate", {"expression": """
+                (() => {
+                  window.scrollTo(0, 0);
+                  document.querySelector('[data-tab="memories"]').click();
+                })()
+            """})
+            time.sleep(0.5)
+            cdp.call("Runtime.evaluate", {"expression": """
+                (() => {
+                  const btn = document.getElementById('btn-bulk-approve');
+                  if (btn) { btn.click(); }
+                })()
+            """})
+            time.sleep(0.9)
+            snap_approved_ui = _snap("tab1_approved")
+
+            # Assemble strict 4-beat story (~25s): Capture -> Approve -> Recall -> Stale Warning
+            timeline.extend([
+                (snap_approved_ui, 3.0),
+                (f_recall, 4.0),
+                (snap_activity_ui, 3.0),
+                (f_stale, 4.0),
+                (snap_stale_ui, 3.0),
+            ])
         finally:
             if cdp is not None:
+                try:
+                    cdp.call("Browser.close")
+                except Exception:
+                    pass
                 cdp.close()
             chrome_proc.terminate()
-            chrome_proc.wait(timeout=5)
+            try:
+                chrome_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                chrome_proc.kill()
+                chrome_proc.wait(timeout=5)
             server.should_exit = True
             server_th.join(timeout=5)
             server_svc.db.engine.dispose()

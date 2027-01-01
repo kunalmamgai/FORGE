@@ -33,12 +33,12 @@ flowchart LR
   - Each run scans `--limit 5` recent commits to capture rapid burst commits, skips merge/noise commits, sanitizes remote URLs (stripping embedded credentials and blocking `file:///` URIs via `repo:<name>`), and deduplicates atomically via `source_key`.
 - **MCP Proposals (`src/forge/mcp_server/server.py`):**
   - `propose_memory` always inserts `status="draft"`, `entity_status="proposed"`, `source_type="mcp"`, defaults `outcome="solved"` when `fix` is non-empty, infers/canonicalizes `project` from artifacts when omitted, and deduplicates by `content_hash`.
-- **Redaction (`src/forge/ingest/redactor.py`):**
+- **Redaction (`src/forge/security/redactor.py`):**
   - `SecretRedactor.redact()` runs deterministically on every text field before SQLite persistence.
 
 ---
 
-## 2. SQLite Schema v4 (`src/forge/db/`)
+## 2. SQLite Schema v4 (`src/forge/db/engine.py`, `src/forge/db/models.py`)
 
 All relational state, FTS5 full-text indexes, `sqlite-vec` embeddings, and search telemetry live in `~/.forge/forge.db` (plus `-wal`/`-shm`):
 
