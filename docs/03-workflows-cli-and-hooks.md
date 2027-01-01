@@ -292,6 +292,31 @@ forge export --format json --out ./forge-backup.json --include-private
 
 Flags: `--include-private`, `--include-sensitive`, `--include-drafts`.
 
+### Editor rules without MCP
+
+Preview the selected project first. Both formats emit the same concise Markdown.
+
+```bash
+forge-vault export --format claude-md --project my-repo
+forge-vault export --format claude-md --project my-repo --out CLAUDE.md
+forge-vault export --format cursorrules --project my-repo --out .cursorrules
+```
+
+Use `--out AGENTS.md` for other editors. The first export creates the file or appends
+a block. Later runs replace only the block between standalone `<!-- FORGE:START -->`
+and `<!-- FORGE:END -->` lines. Keep your own instructions outside it. Partial,
+repeated or reversed markers stop the export. An empty selection clears stale entries.
+
+A visible `supersedes` link retires its target. Bugs and failed attempts appear under
+pitfalls, and remaining decisions under active decisions. Each bullet uses the first
+available fix, lesson, summary or original text and is limited to 240 characters.
+Use a backup for the full record.
+
+Only approved, shareable memories are included by default. Archived and deleted records
+stay out. Review the generated text before giving it to an agent or committing it.
+The same inclusion flags as backups apply. Private or sensitive content explicitly
+included here becomes readable by anyone with access to the file.
+
 ### Reindexing (`forge reindex`)
 
 Run after changing `[embedding]` provider/model/version settings or recovering an out-of-sync index:
@@ -345,7 +370,7 @@ It reports `Hit@5`, `Hit@10`, Mean Reciprocal Rank (`MRR`), top-1 evidence cover
 | `forge confirm` | `MEMORY_ID` | Approve draft and index into FTS5 + vectors |
 | `forge reject` | `MEMORY_ID` | Archive draft and reject proposed entity links |
 | `forge reindex` | `[--force]` | Rebuild `memories_fts` and `memories_vec` |
-| `forge export` | `-f/--format`, `-o/--out`, `-p/--project`, `--include-private`, `--include-sensitive`, `--include-drafts` | Export Markdown or JSON backup |
+| `forge export` | `-f/--format`, `-o/--out`, `-p/--project`, `--include-private`, `--include-sensitive`, `--include-drafts` | Export a backup or managed editor rules |
 | `forge backup` | `-o/--out`, `[--include-sensitive]` | WAL-safe `sqlite3` backup snapshot + `markdown/` export |
 | `forge entity merge` | `FROM_NAME TO_NAME`, `-k/--kind` | Merge duplicate entities cleanly and refresh FTS5 |
 | `forge stats` | *(none)* | Show memory counts, evidence coverage %, and p50/p95 latency |

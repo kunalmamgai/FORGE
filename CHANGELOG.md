@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- Export project decisions, pitfalls and superseded patterns to a managed block in
+  `CLAUDE.md`, `AGENTS.md` or `.cursorrules` with `--format claude-md|cursorrules`.
+
 ### Changed
 - **PyPI Distribution Name:** Renamed the distribution package from `forge-vault` to `forge-locker`; the CLI entrypoint remains `forge-vault`.
 
