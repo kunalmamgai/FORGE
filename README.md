@@ -131,7 +131,7 @@ If a GUI editor cannot find `forge-vault` on `PATH`, use the full binary path (`
 | `drafts` / `confirm` / `reject` | List drafts (with duplicate hints) and approve or reject them |
 | `reindex` / `repair` | Rebuild vectors on model change or fix index drift (`--dry-run`) |
 | `activity` / `stats` / `eval` | Inspect logged searches by caller, view vault metrics, or run `eval_questions.json` |
-| `backup` / `export` | Create WAL-safe `.db` snapshots + Markdown exports, or export Markdown/JSON |
+| `backup` / `export` | Create WAL-safe `.db` snapshots + Markdown exports, or export Markdown, JSON or managed editor rules |
 | `serve` / `mcp` | Run the `127.0.0.1:8765` web dashboard or `stdio` MCP server |
 | `hook install \| uninstall \| run` | Manage detached `.git/hooks/post-commit` capture (`--limit 5`) |
 | `entity merge` | Merge duplicate entity tags into one canonical name |

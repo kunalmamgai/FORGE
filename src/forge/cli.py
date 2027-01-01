@@ -1008,35 +1008,38 @@ def activity(
 
 @app.command(name="export")
 def export_cmd(
-    fmt: str = typer.Option("markdown", "--format", "-f", help="markdown|json"),
+    fmt: str = typer.Option(
+        "markdown", "--format", "-f", help="markdown|json|claude-md|cursorrules"
+    ),
     out: Path | None = typer.Option(None, "--out", "-o", help="Output file or directory."),
     project: str | None = typer.Option(None, "--project", "-p"),
     include_private: bool = typer.Option(False, "--include-private"),
     include_sensitive: bool = typer.Option(False, "--include-sensitive"),
     include_drafts: bool = typer.Option(False, "--include-drafts"),
 ) -> None:
-    """Export memories and evidence graph to Markdown or JSON."""
+    """Export a Markdown or JSON backup, or refresh a managed editor rule block."""
     from forge.ingest.markdown import export_memories_json, export_memories_markdown
+    from forge.ingest.rules import export_rules
 
-    svc = _state.get_service()
-    if fmt == "json":
-        text, count = export_memories_json(
-            svc.db,
+    exporters = {
+        "markdown": export_memories_markdown,
+        "json": export_memories_json,
+        "claude-md": export_rules,
+        "cursorrules": export_rules,
+    }
+    if fmt not in exporters:
+        raise typer.BadParameter("Choose " + ", ".join(exporters), param_hint="--format")
+    try:
+        text, count = exporters[fmt](
+            _state.get_service().db,
             output_path=out,
             project=project,
             include_private=include_private,
             include_sensitive=include_sensitive,
             include_drafts=include_drafts,
         )
-    else:
-        text, count = export_memories_markdown(
-            svc.db,
-            output_path=out,
-            project=project,
-            include_private=include_private,
-            include_sensitive=include_sensitive,
-            include_drafts=include_drafts,
-        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--out") from exc
     if out is not None:
         console.print(f"[green]Exported {count} memories to[/green] {out}")
     else:
